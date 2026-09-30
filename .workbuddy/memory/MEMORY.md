@@ -1,0 +1,28 @@
+# 项目长期约定（stock 股票历史数据分析与监控）
+
+## 数据口径
+- **K 线统一存储「后复权(HFQ)」**（2026-09-05 起，此前曾为前复权 qfq；已全量重写对齐）。
+  - 采集端 `tencent_ws.get_daily_kline` 默认 `fq='hfq'`；接口节点 hfqday/qfqday/day（指数无复权概念走 day）。
+  - 理由：长期收益评估与量化研究，价格持续累计分红送转、口径不随除权漂移。
+  - **注意**：hfq 为复权累计价，与实时行情原始现价不可直接比较；将来「实时监控接近阈值」需换算（建议阈值用百分比偏离表达）。
+- 数据全部本地 MySQL（daily_kline/stock/watchlist 等），K 线/分析页运行时零外部接口；腾讯接口仅用于「采集/重同步」动作时拉数写库。
+
+## 数据表结构速览
+- `daily_kline(code, trade_date)` 主键，升序存储 hfq OHLCV；amount/pre_close 目前未采集（默认 0/null）。
+- `collect_progress(code)` 断点续传（first/last_kline_date、basic_synced）。
+- 历史起点 2019-01-01（DEFAULT_START）。
+
+## 架构约定（用户偏好，简要）
+- 极简：无 Redis/ORM/WebSocket/router 等；状态在进程内存重启自愈。
+- 后端 FastAPI(8000, uvicorn --reload) + 原生 pymysql SQL；前端 Vite+React(5173) + klinecharts + zustand 切页（无 react-router）。
+- 服务由 stock.ps1/stock.bat 管理（.pids 下 pid 文件，日志在 logs/）。
+- K 线页布局参照腾讯自选股：顶部下拉切标的+周期(日/周/月K，周月由前端对日K重采样)+指标；行情摘要条红涨绿跌（#ef232a/#14b143）。
+- 开发纪律：以 Karpathy 编程四原则为纲（编码前思考/简洁优先/外科手术式修改/目标驱动执行），详见项目根目录 `agent.md`。
+- **需求变更优先（用户硬性约定）**：改动若与旧设计冲突，完全按新需求重写，不做向后兼容、不做历史数据适配，保持最简洁形态（agent.md 原则五）。
+- **自我维护 / 文档随代码同步（用户硬性约定）**：重大变更（目录结构/技术栈/数据库表/接口/启停/红线变化）必须**主动**同步更新 agent.md 或对应 docs。边界：agent.md 只维护 AI 协作层（速查/索引/红线/术语）；详细字段/选型理由在 docs/01~04；强约束（不自启服务/SQL 参数化/HFQ 口径）写入本文件。详见 `agent.md` §6 原则六 + §11 触发清单。
+- **版本管理约定**：当前项目不使用 Git，禁止执行任何 Git 命令，也不进行 Git 状态、日志、差异或提交相关操作。
+- **文件修改范围约定**：修改当前工程目录 `D:\project\stock` 以外的任何文件，必须先获得用户明确确认。
+
+## 运维备忘
+- uvicorn --reload 卡死（子进程 spawn KeyboardInterrupt，stale stdin）时，touch 无效，直接按 stock.ps1 参数重启并更新 .pids/backend.pid。
+- 前端菜单窗口 Ctrl+C/点 × 会连坐杀死 vite（NoNewWindow 共享控制台），约定退出菜单选 0。

@@ -1,0 +1,32 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: stock-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: stock123
+      MYSQL_DATABASE: stock
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./backend/sql/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    command: --default-authentication-plugin=mysql_native_password
+
+  backend:
+    build: ./backend
+    container_name: stock-backend
+    depends_on:
+      - mysql
+    environment:
+      STOCK_MYSQL_HOST: mysql
+      STOCK_MYSQL_PORT: "3306"
+      STOCK_MYSQL_USER: root
+      STOCK_MYSQL_PASSWORD: stock123
+      STOCK_MYSQL_DB: stock
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+
+volumes:
+  mysql_data:

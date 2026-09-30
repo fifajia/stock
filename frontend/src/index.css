@@ -1,0 +1,50 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* 细滚动条（内容区） */
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: rgba(100, 116, 139, 0.35);
+  border-radius: 4px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* A股涨跌配色（红涨绿跌，与 K 线图烛体一致） */
+.text-rise {
+  color: #ef232a;
+}
+.text-fall {
+  color: #14b143;
+}
+.bg-rise {
+  background-color: #ef232a;
+}
+.bg-fall {
+  background-color: #14b143;
+}
+.bg-rise-weak {
+  background-color: rgba(239, 35, 42, 0.08);
+}
+.bg-fall-weak {
+  background-color: rgba(20, 177, 67, 0.08);
+}
