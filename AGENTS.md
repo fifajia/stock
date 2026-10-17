@@ -150,8 +150,7 @@ stock/
 
 - **已实现**：采集、K 线查询、股票管理、基础信息同步、数据源适配器；
   前端 Watchlist / Analysis / Strategies 页面。
-- **部分实现**：`strategy` 已提供策略配置注册表、列表/保存 API 与策略中心配置页；具体策略算法、
-  专属编辑模板和策略跑批仍待按业务逐个实现。
+- **部分实现**：`strategy` 已提供简化参数模板、列表/保存 API 与极值参数表单；极值算法生成独立事件，并提供事务保存方法。策略跑批、计算入口、K线标点和其他策略实现仍待接入。
 - **暂不包含**：行情概览、实时监控、报警记录、数据采集、操作日志模块已移除，后续按需求重新添加。
 
 ### 3.6 功能/需求 → 文件快速定位（动手前先查这张表，不必全项目搜索）
@@ -178,7 +177,11 @@ stock/
 | 改格式化/工具函数 | `frontend/src/lib/format.ts` / `frontend/src/lib/kline.ts` |
 | 改服务启动/端口/日志 | `stock.ps1` / `stock.bat` |
 
+策略参数模板位于 `backend/app/strategy/strategies/extreme_value.json`；外层为策略信息和 params，参数仅含 value/default/min/max/description。各策略独立结果表，极值结果通过 `ExtremeValueStrategy.calculate_and_save` 事务保存，计算API和K线标点后续接入。
+
 **B. 页面 ↔ 接口 ↔ 后端文件（改前端先看它调的谁）**
+
+策略中心 `pages/Strategies.tsx` → `GET /api/strategies`、`PUT /api/strategies/{strategy_key}` → `api/strategy.py`；保存 params 实际值，返回带默认值、边界和说明的模板。
 
 | 前端页面 | 调用的接口 | 后端实现 |
 |---|---|---|

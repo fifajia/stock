@@ -13,6 +13,7 @@
 - 历史起点 2019-01-01（DEFAULT_START）。
 
 ## 架构约定（用户偏好，简要）
+- 各策略独立参数、算法、结果表及展示，实际出现共性后再抽象。模板仅含策略信息及 params(value/default/min/max/description)，不含产品展示配置；下跌幅度直接维护70、35。极值每次变化新增独立记录，无周期编号，后端按规则分组，单一 recorded_at 时间。
 - 极简：无 Redis/ORM/WebSocket/router 等；状态在进程内存重启自愈。
 - 后端 FastAPI(8000, uvicorn --reload) + 原生 pymysql SQL；前端 Vite+React(5173) + klinecharts + zustand 切页（无 react-router）。
 - 服务由 stock.ps1/stock.bat 管理（.pids 下 pid 文件，日志在 logs/）。

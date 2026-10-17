@@ -145,7 +145,7 @@ export default function Strategies() {
                       </label>
                     )
                   })}
-                  <p className="text-xs text-slate-400">下跌35%时预警，下跌70%时切换周期。保存配置后需重新计算，已有结果不会自动更新。</p>
+                  <p className="text-xs text-slate-400">默认下跌35%时预警，下跌70%时切换周期。两个幅度独立配置，同时满足时优先切换周期。保存配置后需重新计算，已有结果不会自动更新。</p>
                   <details className="rounded-lg border border-slate-200 p-3">
                     <summary className="cursor-pointer text-xs font-medium text-slate-500">查看参数模板</summary>
                     <pre className="mt-2 overflow-x-auto rounded bg-slate-950 p-3 font-mono text-xs leading-5 text-slate-100">{JSON.stringify({

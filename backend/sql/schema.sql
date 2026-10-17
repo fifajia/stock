@@ -152,20 +152,16 @@ CREATE TABLE IF NOT EXISTS `strategy_result` (
 CREATE TABLE IF NOT EXISTS `extreme_record` (
   `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '极值记录ID',
   `code` VARCHAR(16) NOT NULL COMMENT '股票代码',
-  `cycle_no` INT NOT NULL COMMENT '周期序号：0=初始周期，正式周期从1开始',
+  `trade_date` DATE NOT NULL COMMENT '极值或状态实际发生日期',
   `record_type` VARCHAR(16) NOT NULL COMMENT 'initial_low/cycle_start/high/low/warning/cycle_reset',
-  `trade_date` DATE NOT NULL COMMENT '当前高低值或关键节点发生日期',
-  `price` DECIMAL(16,6) NOT NULL COMMENT '当前极值或事件触发价格',
+  `price` DECIMAL(16,6) NOT NULL COMMENT '极值或事件触发价格',
   `close_price` DECIMAL(16,6) NOT NULL COMMENT '发生日收盘价',
-  `reference_high` DECIMAL(16,6) DEFAULT NULL COMMENT '预警或周期切换使用的最高值',
-  `threshold_price` DECIMAL(16,6) DEFAULT NULL COMMENT '预警或周期切换阈值',
-  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '记录首次创建时间',
-  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '记录更新时间',
+  `reason` VARCHAR(512) NOT NULL COMMENT '触发原因及判断数值',
+  `recorded_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '数据库记录时间',
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_extreme_record_code_cycle_type` (`code`, `cycle_no`, `record_type`),
-  KEY `idx_extreme_record_code_date` (`code`, `trade_date`),
-  KEY `idx_extreme_record_cycle` (`code`, `cycle_no`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='极值策略高低值与关键节点记录表';
+  KEY `idx_extreme_record_code_date` (`code`, `trade_date`, `id`),
+  KEY `idx_extreme_record_code_type_date` (`code`, `record_type`, `trade_date`, `id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='极值策略独立极值与状态触发记录';
 
 
 -- =============================================================
