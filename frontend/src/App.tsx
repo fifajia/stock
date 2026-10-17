@@ -1,9 +1,7 @@
 import Sidebar from '@/components/layout/Sidebar'
 import Header from '@/components/layout/Header'
-import Dashboard from '@/pages/Dashboard'
 import Analysis from '@/pages/Analysis'
 import Watchlist from '@/pages/Watchlist'
-import Collect from '@/pages/Collect'
 import Strategies from '@/pages/Strategies'
 import Placeholder from '@/pages/Placeholder'
 import { NAV_MAP } from '@/nav'
@@ -18,10 +16,6 @@ export default function App() {
         return <Watchlist />
       case 'analysis':
         return <Analysis />
-      case 'dashboard':
-        return <Dashboard />
-      case 'collect':
-        return <Collect />
       case 'strategies':
         return <Strategies />
       default:
@@ -34,7 +28,7 @@ export default function App() {
       <Sidebar />
       <div className="flex min-w-0 flex-1 flex-col">
         <Header />
-        <main className="flex-1 overflow-y-auto px-6 py-5">{renderPage()}</main>
+        <main className="min-h-0 flex-1 overflow-y-auto px-6 py-5">{renderPage()}</main>
       </div>
     </div>
   )

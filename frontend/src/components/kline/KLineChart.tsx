@@ -6,6 +6,7 @@ import {
   init,
   dispose,
   ActionType,
+  YAxisType,
   type Chart,
   type KLineData,
   type DeepPartial,
@@ -61,7 +62,6 @@ interface Props {
   mas?: number[]
   /** 副图指标；null=关闭副图 */
   sub?: SubIndicator | null
-  height?: number
   /** 十字光标移动回调（离开图形时为 null），可用于顶部行情联动 */
   onCrosshair?: (bar: ChartBar | null) => void
 }
@@ -70,7 +70,6 @@ export default function KLineChart({
   data,
   mas = [5, 10, 20, 60],
   sub = 'VOL',
-  height = 540,
   onCrosshair,
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
@@ -103,7 +102,9 @@ export default function KLineChart({
   /* 换数据：整组替换 + 停在最新一根，清空十字光标 */
   useEffect(() => {
     if (!chart) return
-    chart.applyNewData(data as KLineData[])
+    chart.applyNewData(data as KLineData[], false, () => {
+      chart.setStyles({ yAxis: { type: YAxisType.Normal } })
+    })
     cbRef.current?.(null)
     if (data.length > 0) {
       chart.setOffsetRightDistance(24)
@@ -111,20 +112,25 @@ export default function KLineChart({
     }
   }, [chart, data])
 
-  /* 主图均线 & 副图指标：重建保证与当前配置一致 */
   const masKey = mas.join(',')
   useEffect(() => {
     if (!chart) return
-    chart.removeIndicator('candle_pane', 'MA')
-    const params = [...mas].sort((a, b) => a - b)
+    const params = masKey ? masKey.split(',').map(Number) : []
     if (params.length > 0) {
-      chart.createIndicator({ name: 'MA', calcParams: params }, false, { id: 'candle_pane' })
+      if (chart.getIndicatorByPaneId('candle_pane', 'MA')) {
+        chart.overrideIndicator({ name: 'MA', calcParams: params }, 'candle_pane')
+      } else {
+        chart.createIndicator({ name: 'MA', calcParams: params }, false, { id: 'candle_pane' })
+      }
+    } else {
+      chart.removeIndicator('candle_pane', 'MA')
     }
-    try {
-      chart.removeIndicator('sub_pane')
-    } catch {
-      /* 尚无副图窗格 */
-    }
+    chart.setStyles({ yAxis: { type: YAxisType.Normal } })
+  }, [chart, masKey])
+
+  useEffect(() => {
+    if (!chart) return
+    chart.removeIndicator('sub_pane')
     if (sub) {
       chart.createIndicator(sub, false, {
         id: 'sub_pane',
@@ -132,10 +138,11 @@ export default function KLineChart({
         minHeight: 60,
         dragEnabled: false,
       })
+    } else {
+      chart.removeIndicator('sub_pane')
     }
-    // 窗格重建后触发一次重排
-    requestAnimationFrame(() => chart.resize?.())
-  }, [chart, masKey, sub])
+    chart.setStyles({ yAxis: { type: YAxisType.Normal } })
+  }, [chart, sub])
 
-  return <div ref={hostRef} style={{ height }} className="w-full" />
+  return <div ref={hostRef} className="h-full w-full" />
 }

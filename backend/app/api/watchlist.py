@@ -57,6 +57,14 @@ class ResyncRequest(BaseModel):
     end_date: str = Field(..., description="重同步结束 YYYY-MM-DD（含）")
 
 
+class SyncLatestRequest(BaseModel):
+    codes: list[str] = Field(..., min_length=1)
+
+
+class DeleteWatchlistRequest(BaseModel):
+    code: str
+
+
 @router.post("/resync")
 def resync_watchlist(req: ResyncRequest) -> dict:
     """重同步指定区间：区间内按主键先删后写，区间外数据保留。
@@ -74,7 +82,7 @@ def resync_watchlist(req: ResyncRequest) -> dict:
 
 
 @router.post("/sync-latest")
-def sync_latest() -> dict:
+def sync_latest(req: SyncLatestRequest) -> dict:
     """全池同步到最新：逐股以「最近更新日期」(last_kline_date) 为起点，
     增量拉取到今天并幂等写入；从未采集的股票全量同步。
 
@@ -82,9 +90,37 @@ def sync_latest() -> dict:
     自己的最近更新日期（同日起拉，顺带刷新最近一根对齐收盘值）。
     """
     try:
-        return collector.sync_latest_all()
+        return collector.sync_latest_all(req.codes)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"同步到最新失败: {e}") from e
+
+
+@router.delete("")
+def delete_watchlist(req: DeleteWatchlistRequest) -> dict:
+    """删除股票池标的及其全部关联业务数据。"""
+    try:
+        code = normalize_code(req.code)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            for sql in (
+                "DELETE FROM extreme_record WHERE code=%s",
+                "DELETE FROM strategy_result WHERE code=%s",
+                "DELETE FROM daily_kline WHERE code=%s",
+                "DELETE FROM collect_progress WHERE code=%s",
+                "DELETE FROM watchlist WHERE code=%s",
+                "DELETE FROM stock WHERE code=%s",
+            ):
+                cur.execute(sql, (code,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return {"code": code, "deleted": True}
 
 
 @router.get("")

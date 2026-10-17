@@ -2,14 +2,11 @@
 
 职责（对应设计文档 02 的采集主链路）:
 - collect_kline:   单只股票日线采集（断点续传 + 幂等落库 + 更新 collect_progress）
-- collect_all:     批量采集（默认 watchlist 启用的股票，可指定子集），写 task_record 进度
 - ensure_basic_info: 懒加载基础信息（stock 表缺失或过期才抓取）
 - sync_basic_info / sync_basic_all: 强制同步基础信息
 """
 from __future__ import annotations
 
-import json
-import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -178,72 +175,6 @@ class CollectorService:
             "adj_factor": factor,
         }
 
-    def collect_all(
-        self, codes: list[str] | None = None, start: str | None = None,
-        end: str | None = None, force: bool = False,
-    ) -> dict[str, Any]:
-        """批量采集，默认取 watchlist 中 enabled=1 的股票；可指定 codes 子集。
-
-        写 task_record 进度（前端轮询），逐只采集并更新 processed。
-        """
-        conn = get_connection()
-        try:
-            if codes is None:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT code FROM watchlist WHERE enabled=1 ORDER BY sort_order, id")
-                    codes = [r["code"] for r in cur.fetchall()]
-            codes = [normalize_code(c) for c in codes]
-            total = len(codes)
-
-            task_id = f"clk-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO task_record (task_id, task_type, status, total, params) "
-                    "VALUES (%s, 'collect_kline', 'running', %s, %s)",
-                    (task_id, total, json.dumps({"codes": codes, "start": start, "force": force}, ensure_ascii=False)),
-                )
-            conn.commit()
-        finally:
-            conn.close()
-
-        results, errors = [], []
-        for i, code in enumerate(codes, 1):
-            try:
-                results.append(self.collect_kline(code, start=start, end=end, force=force))
-            except Exception as e:  # noqa: BLE001 - 单只失败不中断批量
-                errors.append({"code": code, "error": str(e)[:300]})
-            # 更新任务进度
-            conn = get_connection()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "UPDATE task_record SET processed=%s WHERE task_id=%s", (i, task_id)
-                    )
-                conn.commit()
-            finally:
-                conn.close()
-
-        status = "failed" if errors else "success"
-        conn = get_connection()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE task_record SET status=%s, finished_at=NOW(), message=%s WHERE task_id=%s",
-                    ("success" if not errors else "failed",
-                     f"{len(errors)} 只失败: {errors[0] if errors else ''}"[:500], task_id),
-                )
-            conn.commit()
-        finally:
-            conn.close()
-
-        return {
-            "task_id": task_id,
-            "total": total,
-            "success": len(results) - len(errors),
-            "failed": errors,
-            "detail": results,
-        }
-
     # ---------------- 复权因子 K ----------------
     def _refresh_adj_factor(self, code: str, trade_date: str, hfq_close: float) -> float | None:
         """刷新 stock.adj_factor（当前后复权总因子 K），返回 K 或 None。
@@ -341,7 +272,7 @@ class CollectorService:
         }
 
     # ---------------- 全池同步到最新 ----------------
-    def sync_latest_all(self) -> dict[str, Any]:
+    def sync_latest_all(self, codes: list[str] | None = None) -> dict[str, Any]:
         """全池增量同步到最新：以每只股票「最近更新日期」为起点拉取到今天。
 
         起点规则: 逐股取 collect_progress.last_kline_date（已采集到的最新日线日期），
@@ -354,14 +285,17 @@ class CollectorService:
         conn = get_connection()
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT w.code, COALESCE(s.name, '') AS name, p.last_kline_date
+                query = """SELECT w.code, COALESCE(s.name, '') AS name, p.last_kline_date
                        FROM watchlist w
                        LEFT JOIN stock s           ON s.code = w.code
                        LEFT JOIN collect_progress p ON p.code = w.code
-                       WHERE w.enabled = 1
-                       ORDER BY CAST(SUBSTRING(w.code, 3) AS UNSIGNED), w.code"""
-                )
+                       WHERE w.enabled = 1"""
+                params = []
+                if codes:
+                    query += " AND w.code IN (" + ",".join(["%s"] * len(codes)) + ")"
+                    params.extend(codes)
+                query += " ORDER BY CAST(SUBSTRING(w.code, 3) AS UNSIGNED), w.code"
+                cur.execute(query, params)
                 rows = cur.fetchall()
         finally:
             conn.close()

@@ -66,9 +66,9 @@ powershell -ExecutionPolicy Bypass -File stock.ps1 start      # 或 stop / resta
 
 | 服务 | 地址 |
 |---|---|
-| 前端 | http://localhost:5173 |
+| 前端 | http://127.0.0.1:5173 |
 | 后端 API 文档 | http://127.0.0.1:8000/docs |
-| 服务管理与数据库 Web 客户端 | 双击 `stock.bat` 打开根目录 `service-menu.hta`，启动 Lagun 后访问 http://127.0.0.1:8080 |
+| 服务管理与数据库 Web 客户端 | 双击 `stock.bat` 打开独立 PowerShell 窗口中的中文菜单，菜单由 `stock.ps1` 显示；开启数据库管理工具后访问 http://127.0.0.1:8080 |
 
 ### 手动方式（调试用）
 

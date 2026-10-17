@@ -193,9 +193,9 @@ export default function Analysis() {
   if (stocks.length === 0) {
     return (
       <Callout tone="warn" title="暂无可分析的股票">
-        当前还没有已获取 K 线数据的标的。请先到「股票池」添加股票并同步历史数据。
+        当前还没有已获取 K 线数据的标的。请先到「股票管理」添加股票并同步历史数据。
         <div className="mt-3">
-          <Button onClick={() => setActivePage('watchlist')}>前往股票池</Button>
+          <Button onClick={() => setActivePage('watchlist')}>前往股票管理</Button>
         </div>
       </Callout>
     )
@@ -209,7 +209,7 @@ export default function Analysis() {
         : 'bg-fall-weak text-fall'
 
   return (
-    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+    <div className="grid h-full min-h-[640px] grid-rows-[auto_auto_minmax(0,1fr)_auto] overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
       {/* ===== ① 顶部工具条：标的切换 / 周期 / 指标 ===== */}
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-slate-100 px-4 py-2.5">
         <StockSelect
@@ -347,9 +347,9 @@ export default function Analysis() {
       </div>
 
       {/* ===== ③ K 线图 ===== */}
-      <div className="px-3 pb-2 pt-2">
+      <div className="min-h-0 px-3 pb-2 pt-2">
         {detailErr ? (
-          <div className="flex h-[520px] flex-col items-center justify-center gap-3 text-sm text-rose-500">
+          <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-rose-500">
             <AlertTriangle className="h-5 w-5" />
             <span>K 线加载失败：{detailErr}</span>
             <Button variant="outline" onClick={() => code && void loadDetail(code)}>
@@ -357,7 +357,7 @@ export default function Analysis() {
             </Button>
           </div>
         ) : viewBars.length === 0 ? (
-          <div className="flex h-[520px] items-center justify-center text-sm text-slate-400">
+          <div className="flex h-full items-center justify-center text-sm text-slate-400">
             加载中...
           </div>
         ) : (
@@ -365,7 +365,6 @@ export default function Analysis() {
             data={displayBars}
             mas={mas}
             sub={sub}
-            height={520}
             onCrosshair={(bar) => setHoverTs(bar ? bar.timestamp : null)}
           />
         )}

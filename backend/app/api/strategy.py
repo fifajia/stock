@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -16,7 +16,7 @@ router = APIRouter(prefix="/api/strategies", tags=["strategies"])
 
 class StrategyUpdateRequest(BaseModel):
     enabled: bool = Field(..., description="是否启用")
-    config: dict[str, Any] = Field(default_factory=dict, description="策略配置 JSON")
+    params: dict[str, Any] = Field(default_factory=dict, description="策略参数实际值，元数据由代码维护")
 
 
 def _serialize(row: dict[str, Any]) -> dict[str, Any]:
@@ -25,15 +25,9 @@ def _serialize(row: dict[str, Any]) -> dict[str, Any]:
     if isinstance(config, str):
         config = json.loads(config)
     return {
-        "strategy_key": row["strategy_key"],
-        "display_name": row.get("display_name") or definition.display_name,
-        "description": row.get("description") or definition.description,
+        **definition.template(config or {}),
         "enabled": bool(row.get("enabled")),
-        "config": (definition.default_config | (config or {})),
         "updated_at": row.get("updated_at"),
-        "documentation": definition.documentation,
-        "editor_template": definition.editor_template,
-        "fields": list(definition.fields),
     }
 
 
@@ -67,7 +61,7 @@ def update_strategy(strategy_key: str, req: StrategyUpdateRequest) -> dict[str, 
 
             definition = get_definition(strategy_key, row)
             try:
-                config = definition.validate_config(req.config)
+                config = definition.validate_config(req.params)
             except (TypeError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=f"策略配置无效: {exc}") from exc
 

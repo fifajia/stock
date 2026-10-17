@@ -2,14 +2,9 @@ import { create } from 'zustand'
 
 /** 侧边导航页面标识（与应用菜单一一对应） */
 export type PageKey =
-  | 'dashboard'
   | 'analysis'
-  | 'monitor'
   | 'watchlist'
   | 'strategies'
-  | 'alerts'
-  | 'collect'
-  | 'audit'
 
 interface AppState {
   /** 当前所在功能页（侧边栏激活项） */

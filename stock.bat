@@ -1,4 +1,7 @@
 @echo off
-rem Open the HTML service menu application.
-mshta.exe "%~dp0service-menu.hta"
-exit /b 0
+setlocal
+cd /d "%~dp0"
+chcp 65001 >nul
+start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0stock.ps1" %*
+endlocal
+exit /b

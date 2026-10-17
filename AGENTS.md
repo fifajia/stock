@@ -106,8 +106,6 @@ stock/
 | `api/` | REST 路由，**一个功能一个文件**（如 collect / kline / watchlist） |
 | `collector/` | 数据采集与基础数据服务；`datasources/` 下放数据源插件（base.py 抽象 + 各实现） |
 | `strategy/` | 策略引擎；`strategies/` 下放策略插件（base.py 抽象 + 各策略实现） |
-| `monitor/` | 实时监控（活跃集筛选、行情轮询） |
-| `alert/` | 报警引擎（阈值判定、去重、落库） |
 | `audit/` | 操作审计日志 |
 | `schemas/` | Pydantic 请求/响应模型 |
 | `db/` | 数据库连接与 SQL（`connection.py` 提供 `get_connection()`） |
@@ -118,7 +116,7 @@ stock/
 
 | 目录 / 文件 | 职责 · 放什么文件 |
 |---|---|
-| `pages/` | 页面组件，**一个功能页一个文件**（Analysis / Watchlist / Collect / Dashboard 等） |
+| `pages/` | 页面组件，**一个功能页一个文件**（Analysis / Watchlist / Strategies 等） |
 | `components/` | 可复用组件：`layout/` 布局、`kline/` K 线相关、`ui/` 基础 UI 原语 |
 | `hooks/` | 自定义 hook（usePolling 等） |
 | `stores/` | Zustand 全局状态（`appStore.ts`） |
@@ -150,11 +148,11 @@ stock/
 
 ### 3.5 模块实现状态
 
-- **已实现**：采集、K 线查询、股票池、基础信息同步、定时任务、数据源适配器；
-  前端 Watchlist / Analysis / Collect / Dashboard 四个页面。
+- **已实现**：采集、K 线查询、股票管理、基础信息同步、数据源适配器；
+  前端 Watchlist / Analysis / Strategies 页面。
 - **部分实现**：`strategy` 已提供策略配置注册表、列表/保存 API 与策略中心配置页；具体策略算法、
   专属编辑模板和策略跑批仍待按业务逐个实现。
-- **占位/待实现**：`monitor`、`alert`、`audit`、`schemas` 均为空模块；前端 monitor / alerts / audit 页面走 Placeholder。
+- **暂不包含**：行情概览、实时监控、报警记录、数据采集、操作日志模块已移除，后续按需求重新添加。
 
 ### 3.6 功能/需求 → 文件快速定位（动手前先查这张表，不必全项目搜索）
 
@@ -186,8 +184,6 @@ stock/
 |---|---|---|
 | 股票池 `pages/Watchlist.tsx` | `/api/watchlist` 增删查、`/search`、`/resync`、`/sync-latest` | `api/watchlist.py` → `collector/service.py` |
 | 股票分析 `pages/Analysis.tsx` | `/api/kline/list`、`/api/kline/{code}` | `api/kline.py` |
-| 行情概览 `pages/Dashboard.tsx` | `/api/collect/progress`、`/api/collect/tasks` | `api/collect.py` |
-| 数据采集 `pages/Collect.tsx` | `/api/collect/kline`、`/api/collect/basic` | `api/collect.py` → `collector/service.py` |
 
 **C. 问题排查 → 先看哪（不改代码也能定位）**
 
@@ -216,10 +212,7 @@ stock/
 | 5 | `collect_progress` | 采集进度（断点续传，PK `code`） | 千级 |
 | 6 | `strategy` | 策略运行时配置（PK `strategy_key`） | 十级 |
 | 7 | `strategy_result` | 策略结果 + 阈值（两阶段监控枢纽） | 十万级 |
-| 8 | `extreme_record` | 极值策略高低值与关键节点 | 千级至十万级 |
-| 9 | `alert_record` | 报警记录（`dedup_key` UNIQUE 去重） | 万级 |
-| 10 | `task_record` | 任务执行记录（前端轮询进度） | 万级 |
-| 11 | `operation_log` | 操作审计日志 | 万级 |
+| 8 | `extreme_record` | 极值策略独立触发记录，无周期编号，单一 recorded_at 时间 | 千级至十万级 |
 
 视图：`v_latest_strategy_result`（每只股票 × 每策略的最新结果）。
 

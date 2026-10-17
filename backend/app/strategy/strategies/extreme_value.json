@@ -1,0 +1,19 @@
+{
+  "strategy_key": "extreme_value",
+  "strategy_name": "极值策略",
+  "description": "根据历史日线跟踪极值，记录新高、新低、首次下跌预警和周期切换，每次变化独立保存。",
+  "params": {
+    "initial_high_multiple": {
+      "value": 2.2, "default": 2.2, "min": 1, "max": null,
+      "description": "初始最高值倍数：达到初始最低值的该倍数时开启正式周期。必须大于1，无上限。"
+    },
+    "cycle_reset_drop_percent": {
+      "value": 70, "default": 70, "min": 0, "max": 100,
+      "description": "新周期下跌幅度：从当前最高值下跌达到该百分比时切换周期。70表示下跌70%。必须大于0且小于100。"
+    },
+    "warning_drop_percent": {
+      "value": 35, "default": 35, "min": 0, "max": 100,
+      "description": "下跌预警幅度：从当前最高值下跌达到该百分比时首次预警。35表示下跌35%。每周期仅一次，必须大于0且小于100。"
+    }
+  }
+}

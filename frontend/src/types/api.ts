@@ -1,40 +1,5 @@
 // 后端 REST API 数据类型定义
 
-/** 采集进度项（GET /api/collect/progress 返回项） */
-export interface ProgressItem {
-  code: string
-  name?: string
-  first_kline_date: string
-  last_kline_date: string
-  basic_synced: number // 0 | 1
-  status: string // success | failed | running | pending
-  retry_count: number
-  error_msg: string
-  updated_at: string
-}
-
-/** 任务记录项（GET /api/collect/tasks 返回项） */
-export interface TaskItem {
-  task_id: string
-  task_type: string
-  status: string // success | failed | running | pending
-  total: number
-  processed: number
-  params?: string
-  message?: string
-  trigger_by?: string
-  started_at?: string
-  finished_at?: string
-}
-
-/** POST /api/collect/kline 的触发结果 */
-export interface CollectTriggerResult {
-  task_id: string
-  total: number
-  success: number
-  failed: number
-}
-
 /** 股票池列表项（GET /api/watchlist） */
 export interface WatchlistItem {
   code: string
@@ -110,6 +75,8 @@ export interface SyncLatestResult {
   items: SyncLatestItem[]
 }
 
+export interface DeleteWatchlistResult { code: string; deleted: boolean }
+
 /** 有 K 线数据的股票清单项（GET /api/kline/list） */
 export interface KlineStock {
   code: string
@@ -149,12 +116,9 @@ export interface KlineDetail {
 /** 策略中心配置项（GET /api/strategies） */
 export interface StrategyItem {
   strategy_key: string
-  display_name: string
+  strategy_name: string
   description: string
   enabled: boolean
-  config: Record<string, unknown>
+  params: Record<string, { value: number; default: number; min: number | null; max: number | null; description: string }>
   updated_at: string
-  documentation: string
-  editor_template: string
-  fields: Array<{ key: string; label: string; type: string; required?: boolean; description?: string }>
 }

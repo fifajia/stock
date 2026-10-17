@@ -266,4 +266,9 @@ VALUES
 
 SET FOREIGN_KEY_CHECKS = 1;
 
+-- 已移除的行情概览、实时监控、报警、任务与操作日志模块不再保留对应表。
+DROP TABLE IF EXISTS `alert_record`;
+DROP TABLE IF EXISTS `task_record`;
+DROP TABLE IF EXISTS `operation_log`;
+
 -- 初始化完成

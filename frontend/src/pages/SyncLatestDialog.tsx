@@ -6,18 +6,20 @@ import Modal from '@/components/ui/modal'
 import type { SyncLatestResult } from '@/types/api'
 import { splitCode } from '@/lib/format'
 
-/** 「同步到最新」弹窗：全池增量同步，起点 = 每只股票各自的最近更新日期。
+/** 「更新数据」弹窗：选中标的增量同步，起点 = 每只股票各自的最近更新日期。
  *  流程: 说明确认 → 运行中（单次请求）→ 结果（成功/失败明细）。
  *  数据幂等: 按 (code, trade_date) 主键 upsert，重复执行安全；单只失败不影响其余。 */
 export default function SyncLatestDialog({
   open,
   count,
+  codes,
   onClose,
   onChanged,
 }: {
   open: boolean
   /** 参与同步的股票池标的数（传当前列表长度，0 时禁止开始） */
   count: number
+  codes: string[]
   onClose: () => void
   /** 同步完成后通知父组件刷新列表 */
   onChanged: () => void
@@ -44,7 +46,7 @@ export default function SyncLatestDialog({
     setPhase('running')
     setErr('')
     try {
-      const r = await http.post<SyncLatestResult>('/watchlist/sync-latest')
+      const r = await http.post<SyncLatestResult>('/watchlist/sync-latest', { codes })
       setResult(r)
       setPhase('done')
       onChanged()
@@ -57,15 +59,15 @@ export default function SyncLatestDialog({
   /* ---------- 确认说明 ---------- */
   if (phase === 'confirm') {
     return (
-      <Modal open title="同步到最新" onClose={close} width={600}>
+      <Modal open title="更新数据" onClose={close} width={600}>
         <div className="space-y-3 text-sm">
           <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
-            <span className="text-slate-500">参与同步的标的</span>
+            <span className="text-slate-500">参与更新的标的</span>
             <span className="font-semibold tabular-nums text-slate-800">{count} 只</span>
           </div>
           <div className="rounded-lg border border-indigo-100 bg-indigo-50/60 p-3.5 text-xs leading-relaxed text-indigo-900">
             <div className="mb-1 font-semibold">同步方式</div>
-            系统逐股读取每只股票<b>最近更新的日期</b>（已采集到的最新日线日期），以该日期为
+            系统逐股读取选中股票<b>最近更新的日期</b>（已采集到的最新日线日期），以该日期为
             起点同步到<b>当前最新</b>：起点当日 K 线一并刷新（对齐行情源收盘值），
             并补齐缺失的最新交易日。从未采集过的股票从 2019-01-01 全量同步。
           </div>
@@ -85,7 +87,7 @@ export default function SyncLatestDialog({
               取消
             </Button>
             <Button disabled={count === 0} onClick={() => void run()}>
-              <RefreshCw className="h-4 w-4" /> 开始同步
+              <RefreshCw className="h-4 w-4" /> 开始更新
             </Button>
           </div>
         </div>
@@ -96,11 +98,11 @@ export default function SyncLatestDialog({
   /* ---------- 运行中 ---------- */
   if (phase === 'running') {
     return (
-      <Modal open title="正在同步到最新" onClose={close} width={520}>
+      <Modal open title="正在更新数据" onClose={close} width={520}>
         <div className="py-10 text-center">
           <Loader2 className="mx-auto h-8 w-8 animate-spin text-indigo-500" />
           <div className="mt-3 text-sm font-medium text-slate-700">
-            正在按每只股票的最近更新日同步到今天…
+            正在按选中股票的最近更新日更新到今天…
           </div>
           <p className="mt-1 text-xs text-slate-400">共 {count} 只标的，完成后自动刷新列表</p>
         </div>
@@ -114,7 +116,7 @@ export default function SyncLatestDialog({
   const hasFail = err || (result && result.failed > 0)
 
   return (
-    <Modal open title="同步到最新 · 结果" onClose={close} width={600}>
+    <Modal open title="更新数据 · 结果" onClose={close} width={600}>
       {err || !result ? (
         <div className="py-4 text-center">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-rose-50 text-rose-500">
@@ -140,7 +142,7 @@ export default function SyncLatestDialog({
               {hasFail ? <AlertTriangle className="h-6 w-6" /> : <CheckCircle2 className="h-6 w-6" />}
             </div>
             <div className="mt-3 text-sm font-medium text-slate-800">
-              全池同步完成：共 {result.total} 只 · 成功 {result.success}
+              数据更新完成：共 {result.total} 只 · 成功 {result.success}
               {result.failed > 0 && <span className="text-rose-500"> · 失败 {result.failed}</span>}
             </div>
             <p className="mt-1 text-xs text-slate-500">

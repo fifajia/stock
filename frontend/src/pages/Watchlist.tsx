@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Plus, Search, RefreshCw, CheckCircle2, AlertTriangle, RotateCcw, Download, X } from 'lucide-react'
+import { Plus, Search, RefreshCw, CheckCircle2, AlertTriangle, RotateCcw, Download, X, Trash2 } from 'lucide-react'
 import { http } from '@/api/client'
 import { Card, Badge, Button, thCls, tdCls } from '@/components/ui/primitives'
 import Modal from '@/components/ui/modal'
@@ -14,7 +14,7 @@ import type {
 } from '@/types/api'
 import { splitCode, fmtDateTime, HISTORY_START, todayStr } from '@/lib/format'
 
-/** 股票池：标的列表 + 新增（实时查询 → 选股 → 设置采集区间 → 入池并同步历史）
+/** 股票管理：标的列表 + 新增（实时查询 → 选股 → 设置采集区间 → 入池并同步历史）
  *  数据按需加载：进入页面拉一次 + 手动刷新 + 新增完成后自动刷新，不常驻轮询。
  *  列表按股票代码升序（后端排序）；顶部搜索框支持代码/中文名称过滤。 */
 export default function Watchlist() {
@@ -28,11 +28,13 @@ export default function Watchlist() {
   const [resyncTarget, setResyncTarget] = useState<WatchlistItem | null>(null)
   const [syncOpen, setSyncOpen] = useState(false)
   const [q, setQ] = useState('')
+  const [selectedCodes, setSelectedCodes] = useState<string[]>([])
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
       setList(await http.get<WatchlistItem[]>('/watchlist'))
+      setSelectedCodes([])
       setErr('')
     } catch (e) {
       setErr((e as Error).message)
@@ -62,19 +64,33 @@ export default function Watchlist() {
     })
   }, [list, q])
 
+  function toggleSelected(code: string) {
+    setSelectedCodes((current) => current.includes(code) ? current.filter((item) => item !== code) : [...current, code])
+  }
+
+  async function removeStock(item: WatchlistItem) {
+    if (!window.confirm('确定删除「' + (item.name || item.code) + '」及其全部关联数据吗？')) return
+    try {
+      await http.delete('/watchlist', { code: item.code })
+      await load()
+    } catch (e) {
+      setErr((e as Error).message)
+    }
+  }
+
   return (
     <div className="space-y-4">
       <Card
-        title="股票池 · 标的列表"
+        title="股票管理 · 标的列表"
         extra={
           <div className="flex items-center gap-2">
             <Button
               variant="accent"
               onClick={() => setSyncOpen(true)}
-              disabled={loading || !list || list.length === 0}
-              title="逐股以其最近更新日为起点，增量同步到当前最新"
+              disabled={loading || selectedCodes.length === 0}
+              title="仅更新选中的股票到最新数据"
             >
-              <Download className="h-4 w-4" /> 同步到最新
+              <Download className="h-4 w-4" /> 更新数据（{selectedCodes.length}）
             </Button>
             <Button
               variant="outline"
@@ -99,7 +115,7 @@ export default function Watchlist() {
           <div className="py-12 text-center text-sm text-slate-400">加载中...</div>
         ) : list.length === 0 ? (
           <div className="py-12 text-center text-sm text-slate-400">
-            股票池为空。点击右上角「新增」添加第一只股票。
+            股票管理为空。点击右上角「新增」添加第一只股票。
           </div>
         ) : (
           <>
@@ -139,7 +155,7 @@ export default function Watchlist() {
                   <thead>
                     <tr className="border-b border-slate-100">
                       <th className={thCls}>股票</th>
-                      <th className={thCls}>已采集 K 线区间</th>
+                      <th className={thCls}>数据区间</th>
                       <th className={thCls}>状态</th>
                       <th className={`${thCls} text-right`}>最近更新</th>
                       <th className={`${thCls} text-right`}>操作</th>
@@ -155,6 +171,7 @@ export default function Watchlist() {
                           className="border-b border-slate-50 last:border-0 hover:bg-slate-50/60"
                         >
                           <td className={tdCls}>
+                            <input type="checkbox" checked={selectedCodes.includes(w.code)} onChange={() => toggleSelected(w.code)} className="mr-2 h-4 w-4 accent-indigo-600" />
                             <Badge tone={w.market === 'SH' ? 'info' : w.market === 'SZ' ? 'ok' : 'idle'}>
                               {w.market || '—'}
                             </Badge>
@@ -191,6 +208,9 @@ export default function Watchlist() {
                               >
                                 <RotateCcw className="h-3.5 w-3.5" /> 重新同步
                               </Button>
+                              <Button variant="danger" onClick={() => void removeStock(w)} title="删除股票及关联数据">
+                                <Trash2 className="h-3.5 w-3.5" /> 删除
+                              </Button>
                             </div>
                           </td>
                         </tr>
@@ -212,7 +232,8 @@ export default function Watchlist() {
       />
       <SyncLatestDialog
         open={syncOpen}
-        count={list?.length ?? 0}
+        count={selectedCodes.length}
+        codes={selectedCodes}
         onClose={() => setSyncOpen(false)}
         onChanged={() => void load()}
       />
@@ -414,7 +435,7 @@ function AddDialog({
                 />
               </div>
               <p className="mt-2 text-xs leading-relaxed text-slate-400">
-                确认后将先把「{selected.name}」加入股票池，再同步该区间历史 K 线（断点续传、幂等写入）。
+                确认后将先把「{selected.name}」加入股票管理，再同步该区间历史 K 线（断点续传、幂等写入）。
               </p>
               <div className="mt-3 flex justify-end">
                 <Button loading={adding} disabled={disabledAdd} onClick={() => void doAdd()}>
@@ -450,7 +471,7 @@ function DonePane({
         {ok ? <CheckCircle2 className="h-6 w-6" /> : <AlertTriangle className="h-6 w-6" />}
       </div>
       <div className="mt-3 text-sm font-medium text-slate-800">
-        {r.name || r.code} 已加入股票池{r.already ? '（原本已存在）' : ''}
+        {r.name || r.code} 已加入股票管理{r.already ? '（原本已存在）' : ''}
       </div>
       <p className="mt-1 text-xs text-slate-500">
         {ok

@@ -12,7 +12,7 @@
 
   端口约定：
     后端  http://127.0.0.1:8000   (Swagger 文档: /docs)
-    前端  http://localhost:5173
+    前端  http://127.0.0.1:5173
     数据库 MySQL 3306
 #>
 
@@ -35,7 +35,7 @@ $LogDir = Join-Path $ProjectRoot 'logs'
 # 运行时：显式使用本机独立环境（D:\program 下），不回退到任何 venv
 $PythonExe = if (Test-Path 'D:\program\python\python.exe') { 'D:\program\python\python.exe' } else { 'python' }
 $NpmExe    = if (Test-Path 'D:\program\node\npm.cmd')      { 'D:\program\node\npm.cmd' }      else { 'npm' }
-$LagunPythonExe = 'C:\Users\YUNAN\.workbuddy\binaries\python\envs\default\Scripts\python.exe'
+$LagunPythonExe = $PythonExe
 $LagunScript = Join-Path $ProjectRoot 'tools\lagun\run_lagun.py'
 
 function Ensure-PidDir {
@@ -238,7 +238,7 @@ function Start-Frontend {
   try {
     # npm.cmd 经 cmd.exe 包裹启动。-NoNewWindow 显式禁止 cmd 弹出新控制台窗口，
     # 输出经重定向写入日志文件，菜单窗口保持干净。
-    $inner = '"' + $NpmExe + '" run dev'
+    $inner = '"' + $NpmExe + '" run dev <NUL'
     $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $inner -WorkingDirectory $FrontendDir `
               -NoNewWindow `
               -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
@@ -248,7 +248,7 @@ function Start-Frontend {
   }
   $proc.Id | Out-File $FrontendPidFile -Encoding ascii
   if (Wait-Port $FE_PORT 30) {
-    Write-Host ('  [前端] 已就绪: http://localhost:' + $FE_PORT) -ForegroundColor Green
+    Write-Host ('  [前端] 已就绪: http://127.0.0.1:' + $FE_PORT) -ForegroundColor Green
   } else {
     Write-Host ('  [前端] 进程已启动但 30 秒内端口未就绪，请查看日志: ' + $outLog) -ForegroundColor Yellow
   }
@@ -390,7 +390,7 @@ function Show-Status {
   $fPidStr = if ($fPid) { [string]$fPid } else { '-' }
   $lPidStr = if ($lPid) { [string]$lPid } else { '-' }
   $bUrl = if ($bRun) { 'http://127.0.0.1:8000' } else { '-' }
-  $fUrl = if ($fRun) { 'http://localhost:5173' } else { '-' }
+  $fUrl = if ($fRun) { 'http://127.0.0.1:5173' } else { '-' }
   $lUrl = if ($lRun) { 'http://127.0.0.1:8080' } else { '-' }
   Write-Host ''
   Write-Host '  ------ 服务状态 ------'
@@ -407,7 +407,11 @@ function Show-BriefStatus {
   $f = if (Port-Listening $FE_PORT) { '运行中' } else { '已停止' }
   $l = if (Port-Listening $LAGUN_PORT) { '运行中' } else { '已停止' }
   $d = if (Port-Listening $DB_PORT) { '运行中' } else { '已停止' }
-  Write-Host ('    当前状态:  后端 ' + $b + '  |  前端 ' + $f + '  |  Lagun ' + $l + '  |  MySQL ' + $d)
+  Write-Host ('    后端           ' + $b + '  http://127.0.0.1:' + $BE_PORT)
+  Write-Host ('    前端           ' + $f + '  http://127.0.0.1:' + $FE_PORT)
+  Write-Host ('    数据库管理工具 ' + $l + '  http://127.0.0.1:' + $LAGUN_PORT)
+  Write-Host ('    MySQL          ' + $d + '  127.0.0.1:' + $DB_PORT)
+  Write-Host ('    后端接口文档           http://127.0.0.1:' + $BE_PORT + '/docs')
   Write-Host ''
 }
 
@@ -424,28 +428,28 @@ function Show-Menu {
     Write-Host '    3. 重启全部'
     Write-Host '    4. 重启后端'
     Write-Host '    5. 重启前端'
-    Write-Host '    6. 查看状态'
-    Write-Host '    8. 开启 Lagun'
-    Write-Host '    9. 关闭 Lagun'
+    Write-Host '    6. 查看服务状态'
+    Write-Host '    8. 开启数据库管理工具'
+    Write-Host '    9. 关闭数据库管理工具'
     Write-Host '    0. 退出'
     Write-Host '  ========================================'
     $choice = (Read-Host '    请选择').Trim()
+    if ($choice -eq '') { continue }
     switch ($choice) {
       '1' { Start-Backend; Start-Frontend }
       '2' { Stop-Backend; Stop-Frontend }
       '3' { Stop-Backend; Stop-Frontend; Start-Backend; Start-Frontend }
       '4' { Stop-Backend;  Start-Backend }
       '5' { Stop-Frontend; Start-Frontend }
-      '6' { Show-Status }
-      '8' { Start-Lagun }
+      '6' { Write-Host '  正在查看服务状态...' -ForegroundColor Cyan; Show-Status }
+      '8' { Write-Host '  正在开启数据库管理工具...' -ForegroundColor Cyan; Start-Lagun }
       '9' { Stop-Lagun }
       '0' { $exit = $true }
       default { Write-Host '    无效选择，请重试。' -ForegroundColor Yellow }
     }
     if (-not $exit) {
       Write-Host ''
-      Write-Host '  按任意键返回菜单...' -ForegroundColor Gray
-      $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+      $null = Read-Host '  操作结束，按回车返回菜单'
     }
   }
   Write-Host ''
