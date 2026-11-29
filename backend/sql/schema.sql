@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS `stock` (
   `float_share`     DECIMAL(20,2)          DEFAULT NULL   COMMENT '流通股本（万股）',
   `status`          TINYINT       NOT NULL DEFAULT 1      COMMENT '状态: 1正常 2退市 3停牌',
   `basic_synced_at` DATETIME               DEFAULT NULL   COMMENT '基础信息最近同步时间',
-  `adj_factor`      DECIMAL(16,6)          DEFAULT NULL   COMMENT '后复权总因子 K = 最新交易日 hfq收盘÷不复权收盘（股票级单个标量；查看前复权视图时 OHLC 整体 ÷K 换算）',
+  `adj_factor`      DECIMAL(16,6)          DEFAULT NULL   COMMENT '旧复权总因子（不参与展示及策略计算）',
   `created_at`      DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `updated_at`      DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`code`),
@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS `daily_kline` (
   `pct_chg`       DECIMAL(8,4)           DEFAULT NULL  COMMENT '涨跌幅(%)',
   `chg_amount`    DECIMAL(12,4)          DEFAULT NULL  COMMENT '涨跌额',
   `turnover_rate` DECIMAL(8,4)           DEFAULT NULL  COMMENT '换手率(%)',
-  `adj_factor`    DECIMAL(16,6)          DEFAULT NULL  COMMENT '逐日复权因子（预留，未启用；前复权换算统一用 stock.adj_factor 总因子）',
+  `adj_factor`    DECIMAL(16,6)          DEFAULT NULL  COMMENT '逐日复权因子（预留，未启用；展示使用独立 daily_kline_qfq 表）',
   `source`        VARCHAR(32)   NOT NULL DEFAULT ''    COMMENT '数据来源标识（可插拔数据源）',
   `created_at`    DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '写入时间',
   PRIMARY KEY (`code`, `trade_date`),
@@ -153,14 +153,17 @@ CREATE TABLE IF NOT EXISTS `extreme_record` (
   `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '极值记录ID',
   `code` VARCHAR(16) NOT NULL COMMENT '股票代码',
   `trade_date` DATE NOT NULL COMMENT '极值或状态实际发生日期',
-  `record_type` VARCHAR(16) NOT NULL COMMENT 'initial_low/cycle_start/high/low/warning/cycle_reset',
+  `record_type` VARCHAR(16) NOT NULL COMMENT 'initial_low/cycle_start/cycle_reset/high/low/warning/rebuy',
+  `cycle_no` INT NOT NULL COMMENT '股票内周期编号，0初始观察，正式周期从1递增',
+  `is_latest_extreme` TINYINT NOT NULL DEFAULT 0 COMMENT '本周期最终高低点1，其余事件0',
   `price` DECIMAL(16,6) NOT NULL COMMENT '极值或事件触发价格',
   `close_price` DECIMAL(16,6) NOT NULL COMMENT '发生日收盘价',
   `reason` VARCHAR(512) NOT NULL COMMENT '触发原因及判断数值',
   `recorded_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '数据库记录时间',
   PRIMARY KEY (`id`),
   KEY `idx_extreme_record_code_date` (`code`, `trade_date`, `id`),
-  KEY `idx_extreme_record_code_type_date` (`code`, `record_type`, `trade_date`, `id`)
+  KEY `idx_extreme_record_code_type_date` (`code`, `record_type`, `trade_date`, `id`),
+  KEY `idx_extreme_record_cycle_extreme` (`code`, `cycle_no`, `is_latest_extreme`, `record_type`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='极值策略独立极值与状态触发记录';
 
 
@@ -253,14 +256,34 @@ JOIN (
 INSERT IGNORE INTO `strategy`
   (`strategy_key`, `display_name`, `description`, `enabled`, `sort_order`)
 VALUES
-  ('extreme_value', '极值策略', '跟踪 OHLC 极值并计算历史高低点与下跌预警', 1, 0),
-  ('take_profit', '止盈策略', '基于持仓成本与近期高点计算止盈阈值', 1, 1),
-  ('stop_loss',   '止损策略', '基于持仓成本与回撤幅度计算止损阈值', 1, 2),
-  ('chase_high',  '追高策略', '识别放量突破，计算追高介入阈值',     0, 3),
-  ('dip_buy',     '抄底策略', '识别超跌回踩，计算抄底介入阈值',     0, 4);
+  ('extreme_value', '极值策略', '按收盘价识别25%大区间、低点回撤及35%警戒', 1, 0);
 
 
 SET FOREIGN_KEY_CHECKS = 1;
+
+CREATE TABLE IF NOT EXISTS `app_user` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `username` VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `password_hash` VARCHAR(256) NOT NULL,
+  `role` ENUM('reader', 'operator') NOT NULL,
+  `enabled` TINYINT NOT NULL DEFAULT 1,
+  `failed_attempts` INT NOT NULL DEFAULT 0,
+  `locked_until` DATETIME DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_username` (`username`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS `user_session` (
+  `token_hash` CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `user_id` BIGINT NOT NULL,
+  `expires_at` DATETIME NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`token_hash`),
+  KEY `idx_user_id` (`user_id`),
+  KEY `idx_expires_at` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- 已移除的行情概览、实时监控、报警、任务与操作日志模块不再保留对应表。
 DROP TABLE IF EXISTS `alert_record`;
@@ -268,3 +291,35 @@ DROP TABLE IF EXISTS `task_record`;
 DROP TABLE IF EXISTS `operation_log`;
 
 -- 初始化完成
+
+-- 真实前复权展示行情；不参与策略计算。
+CREATE TABLE IF NOT EXISTS daily_kline_qfq (
+  code VARCHAR(16) NOT NULL,
+  trade_date DATE NOT NULL,
+  open DECIMAL(12,4) NOT NULL,
+  high DECIMAL(12,4) NOT NULL,
+  low DECIMAL(12,4) NOT NULL,
+  close DECIMAL(12,4) NOT NULL,
+  volume BIGINT NOT NULL DEFAULT 0,
+  source VARCHAR(32) NOT NULL DEFAULT '',
+  PRIMARY KEY (code, trade_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='真实前复权展示行情';
+
+-- 买卖操作确认提醒；已有库可单独执行 operation_reminders.sql。
+CREATE TABLE IF NOT EXISTS `operation_reminder` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '操作提醒ID',
+  `code` VARCHAR(16) NOT NULL COMMENT '归一化股票代码',
+  `strategy_key` VARCHAR(64) NOT NULL COMMENT '策略标识',
+  `trade_date` DATE NOT NULL COMMENT 'B/S点交易日期',
+  `reminder_type` ENUM('warning_sell', 'rebuy', 'clear_sell') NOT NULL,
+  `price` DECIMAL(16,6) NOT NULL COMMENT '信号日真实前复权收盘价快照',
+  `reason` VARCHAR(512) NOT NULL COMMENT '生成时策略详情的前复权说明',
+  `status` ENUM('pending', 'completed', 'ignored') NOT NULL DEFAULT 'pending',
+  `confirmed_by` BIGINT DEFAULT NULL COMMENT '确认人，逻辑关联app_user.id',
+  `confirmed_at` DATETIME DEFAULT NULL COMMENT '确认完成或忽略的UTC时间',
+  `created_at` DATETIME NOT NULL COMMENT 'UTC生成时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_reminder_signal` (`code`, `strategy_key`, `trade_date`),
+  KEY `idx_reminder_status_date` (`status`, `trade_date`, `id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  COMMENT='策略买卖操作确认提醒';

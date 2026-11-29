@@ -3,11 +3,14 @@ import { Check, RefreshCw, Save } from 'lucide-react'
 import { http } from '@/api/client'
 import { Badge, Button, Card } from '@/components/ui/primitives'
 import type { StrategyItem } from '@/types/api'
+import { useAuthStore } from '@/stores/authStore'
 
 const extremeLabels: Record<string, string> = {
-  initial_high_multiple: '初始最高值倍数',
-  cycle_reset_drop_percent: '新周期下跌幅度（%）',
+  initial_high_multiple: '初始上涨倍数',
+  cycle_reset_drop_percent: '周期重置跌幅（%）',
+  interval_percent: '阶段高低点识别阈值（%）',
   warning_drop_percent: '下跌预警幅度（%）',
+  rebuy_rise_percent: '再买入涨幅（%）',
 }
 
 function formatConfig(item: StrategyItem) {
@@ -15,6 +18,7 @@ function formatConfig(item: StrategyItem) {
 }
 
 export default function Strategies() {
+  const canOperate = useAuthStore((state) => state.user?.role === 'operator')
   const [items, setItems] = useState<StrategyItem[]>([])
   const [selectedKey, setSelectedKey] = useState('')
   const [draft, setDraft] = useState('')
@@ -72,7 +76,7 @@ export default function Strategies() {
       const updated = await http.put<StrategyItem>(`/strategies/${selected.strategy_key}`, { enabled, params: config })
       setItems((current) => current.map((item) => (item.strategy_key === updated.strategy_key ? updated : item)))
       setDraft(formatConfig(updated))
-      setMessage('已保存')
+      setMessage('已保存；请到股票分析页点击“手工计算”，使用新参数更新结果。')
       setError('')
     } catch (err) {
       setError((err as Error).message)
@@ -129,7 +133,7 @@ export default function Strategies() {
                 <div>{selected.description}</div>
               </div>
               <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-slate-700">
-                <input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} className="h-4 w-4 rounded border-slate-300 text-indigo-600" />
+                <input type="checkbox" disabled={!canOperate} checked={enabled} onChange={(event) => setEnabled(event.target.checked)} className="h-4 w-4 rounded border-slate-300 text-indigo-600" />
                 启用策略
               </label>
               {selected.strategy_key === 'extreme_value' ? (
@@ -140,12 +144,12 @@ export default function Strategies() {
                       <label key={key} className="block">
                         <span className="text-sm font-medium text-slate-700">{extremeLabels[key] ?? key}</span>
                         <span className="mt-1 block text-xs text-slate-400">{param.description}</span>
-                        <input type="number" step="any" value={String(values[key] ?? '')} onChange={(event) => updateField(key, event.target.value)} className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums outline-none ring-indigo-500 focus:ring-2" />
+                        <input type="number" disabled={!canOperate} step="any" value={String(values[key] ?? '')} onChange={(event) => updateField(key, event.target.value)} className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums outline-none ring-indigo-500 focus:ring-2" />
                         <span className="mt-1 block text-xs text-slate-400">默认值：{param.default}；下界：{param.min ?? '无限制'}；上界：{param.max ?? '无限制'}</span>
                       </label>
                     )
                   })}
-                  <p className="text-xs text-slate-400">默认下跌35%时预警，下跌70%时切换周期。两个幅度独立配置，同时满足时优先切换周期。保存配置后需重新计算，已有结果不会自动更新。</p>
+                  <p className="text-xs text-slate-400">初始低点上涨2.2倍开启外层周期，收盘从周期高点下跌70%重置。阶段高低点识别阈值默认25%，只识别周期内波动，不划分新的周期。下跌预警默认35%，再买入单日涨幅默认4.5%，分别独立配置。全部使用收盘价；保存后请到股票分析页点击“手工计算”，已有结果不会自动更新。</p>
                   <details className="rounded-lg border border-slate-200 p-3">
                     <summary className="cursor-pointer text-xs font-medium text-slate-500">查看参数模板</summary>
                     <pre className="mt-2 overflow-x-auto rounded bg-slate-950 p-3 font-mono text-xs leading-5 text-slate-100">{JSON.stringify({
@@ -157,7 +161,7 @@ export default function Strategies() {
                   </details>
                 </div>
               ) : <div className="py-4 text-sm text-slate-400">该策略的参数与表单尚未实现。</div>}
-              <div className="flex justify-end"><Button onClick={() => void save()} loading={saving}><Save className="h-4 w-4" /> 保存配置</Button></div>
+              <div className="flex justify-end"><Button disabled={!canOperate} onClick={() => void save()} loading={saving}><Save className="h-4 w-4" /> 保存配置</Button></div>
             </div>
           ) : <div className="py-12 text-center text-sm text-slate-400">加载策略配置中...</div>}
         </Card>

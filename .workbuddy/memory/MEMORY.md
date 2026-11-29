@@ -1,6 +1,7 @@
 # 项目长期约定（stock 股票历史数据分析与监控）
 
 ## 数据口径
+- 操作提醒单独存表，不记录策略参数；价格保存信号日真实前复权收盘价，原因与策略详情共用前复权文案。每股每次只新增晚于全部已有提醒最大信号日期的最新B/S一条（跨周期同样仅一条）；无B/S不写空记录或扫描进度。70%周期重置对应清仓S。完成/忽略记录确认人和时间，重算新增提醒时，先同事务自动忽略同股所有旧待确认提醒（不填写人工确认人和时间），再新增最新待确认；无新提醒不改状态，已处理/忽略记录不变。
 - **K 线统一存储「后复权(HFQ)」**（2026-09-05 起，此前曾为前复权 qfq；已全量重写对齐）。
   - 采集端 `tencent_ws.get_daily_kline` 默认 `fq='hfq'`；接口节点 hfqday/qfqday/day（指数无复权概念走 day）。
   - 理由：长期收益评估与量化研究，价格持续累计分红送转、口径不随除权漂移。
@@ -13,6 +14,7 @@
 - 历史起点 2019-01-01（DEFAULT_START）。
 
 ## 架构约定（用户偏好，简要）
+- 平台需登录；仅两种角色：`reader`（只读）、`operator`（可操作）。业务写接口由后端验证角色及 CSRF，会话落 MySQL。账号由命令行维护，无公开注册；用户暂时选择 HTTP，Cookie Secure 默认关闭，HTTPS 部署再开启。
 - 各策略独立参数、算法、结果表及展示，实际出现共性后再抽象。模板仅含策略信息及 params(value/default/min/max/description)，不含产品展示配置；下跌幅度直接维护70、35。极值每次变化新增独立记录，无周期编号，后端按规则分组，单一 recorded_at 时间。
 - 极简：无 Redis/ORM/WebSocket/router 等；状态在进程内存重启自愈。
 - 后端 FastAPI(8000, uvicorn --reload) + 原生 pymysql SQL；前端 Vite+React(5173) + klinecharts + zustand 切页（无 react-router）。
@@ -25,5 +27,6 @@
 - **文件修改范围约定**：修改当前工程目录 `D:\project\stock` 以外的任何文件，必须先获得用户明确确认。
 
 ## 运维备忘
+- WSL 后端使用项目根目录 `.venv`；`stock.sh` 默认选择 `.venv/bin/python`，可用 `STOCK_PYTHON` 覆盖。数据库位于 Windows 主机，默认使用 WSL 网关地址，并将 `STOCK_MYSQL_HOST` / `STOCK_MYSQL_PORT` 传给后端；不自动启动任何服务。
 - uvicorn --reload 卡死（子进程 spawn KeyboardInterrupt，stale stdin）时，touch 无效，直接按 stock.ps1 参数重启并更新 .pids/backend.pid。
 - 前端菜单窗口 Ctrl+C/点 × 会连坐杀死 vite（NoNewWindow 共享控制台），约定退出菜单选 0。

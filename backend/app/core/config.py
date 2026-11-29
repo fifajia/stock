@@ -1,5 +1,6 @@
 """应用配置，通过环境变量 STOCK_* 覆盖"""
 from pydantic_settings import BaseSettings
+from pydantic import Field
 
 
 class Settings(BaseSettings):
@@ -8,9 +9,12 @@ class Settings(BaseSettings):
     # 数据库
     mysql_host: str = "127.0.0.1"
     mysql_port: int = 3306
-    mysql_user: str = "root"
-    mysql_password: str = ""
+    mysql_user: str = "stock_app"
+    mysql_password: str = "stock_app"
     mysql_db: str = "stock"
+
+    session_hours: int = Field(default=12, ge=1, le=168)
+    session_cookie_secure: bool = False
 
     # 数据源（可插拔，当前为腾讯自选股）
     datasource: str = "tencent_ws"

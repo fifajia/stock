@@ -2,6 +2,7 @@ import {
   Layers,
   TrendingUp,
   GitBranch,
+  BellRing,
   type LucideIcon,
 } from 'lucide-react'
 import type { PageKey } from '@/stores/appStore'
@@ -20,6 +21,18 @@ export interface NavItem {
 /** 左侧导航配置：顺序即显示顺序 */
 export const NAV: NavItem[] = [
   {
+    key: 'watchlist',
+    label: '股票池',
+    icon: Layers,
+    desc: '关注标的的维护与历史数据同步',
+  },
+  {
+    key: 'reminders',
+    label: '操作提醒',
+    icon: BellRing,
+    desc: '买卖信号确认与处理记录',
+  },
+  {
     key: 'analysis',
     label: '股票分析',
     icon: TrendingUp,
@@ -27,7 +40,7 @@ export const NAV: NavItem[] = [
   },
   {
     key: 'strategies',
-    label: '策略中心',
+    label: '策略管理',
     icon: GitBranch,
     desc: '策略插件开关、参数与计算结果',
     plan: [
@@ -37,12 +50,6 @@ export const NAV: NavItem[] = [
       '查看每只股票 × 每个策略的最新信号与阈值',
     ],
     api: ['GET /api/strategies', 'POST /api/strategy/run', 'GET /api/strategy/result'],
-  },
-  {
-    key: 'watchlist',
-    label: '股票管理',
-    icon: Layers,
-    desc: '关注标的的维护与历史数据同步',
   },
 ]
 

@@ -7,6 +7,7 @@ venv/
 dist/
 build/
 .pytest_cache/
+.workbuddy
 
 # Node
 node_modules/
@@ -16,6 +17,12 @@ dist-ssr/
 # 环境与编辑器
 .env
 .env.*
+deploy/compose.env
+deploy/initial-admin.json
+deploy/.deploy.lock
+deploy/.compose.env.*
+deploy/.initial-admin.*
+backups/
 .vscode/
 .idea/
 .DS_Store

@@ -62,7 +62,7 @@ class SyncLatestRequest(BaseModel):
 
 
 class DeleteWatchlistRequest(BaseModel):
-    code: str
+    codes: list[str] = Field(..., min_length=1)
 
 
 @router.post("/resync")
@@ -97,35 +97,38 @@ def sync_latest(req: SyncLatestRequest) -> dict:
 
 @router.delete("")
 def delete_watchlist(req: DeleteWatchlistRequest) -> dict:
-    """删除股票池标的及其全部关联业务数据。"""
+    """在同一事务中批量删除股票池标的及其全部关联业务数据。"""
     try:
-        code = normalize_code(req.code)
+        codes = list(dict.fromkeys(normalize_code(code) for code in req.codes))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=str(e)) from e
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             for sql in (
+                "DELETE FROM operation_reminder WHERE code=%s",
                 "DELETE FROM extreme_record WHERE code=%s",
                 "DELETE FROM strategy_result WHERE code=%s",
+                "DELETE FROM daily_kline_qfq WHERE code=%s",
                 "DELETE FROM daily_kline WHERE code=%s",
                 "DELETE FROM collect_progress WHERE code=%s",
                 "DELETE FROM watchlist WHERE code=%s",
                 "DELETE FROM stock WHERE code=%s",
             ):
-                cur.execute(sql, (code,))
+                for code in codes:
+                    cur.execute(sql, (code,))
         conn.commit()
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
-    return {"code": code, "deleted": True}
+    return {"codes": codes, "deleted": True}
 
 
 @router.get("")
 def list_watchlist() -> list[dict]:
-    """股票池列表：代码/名称/市场 + 采集进度（K线区间、状态）。
+    """股票池列表：代码/名称/市场、K线区间及有无待确认提醒。
 
     watchlist 为主表 LEFT JOIN stock（名称）与 collect_progress（采集进度），
     未采集/未同步基础信息的股票也能列出。按股票代码数字部分升序排列。
@@ -138,14 +141,44 @@ def list_watchlist() -> list[dict]:
                           s.name, s.market,
                           p.first_kline_date, p.last_kline_date,
                           p.basic_synced, p.status AS collect_status,
-                          p.error_msg, p.updated_at AS collect_updated_at
+                          p.error_msg, p.updated_at AS collect_updated_at,
+                          k.close AS last_close, h.price AS latest_high_price,
+                          q.close AS display_last_close, qh.close AS display_high_price,
+                          EXISTS (SELECT 1 FROM operation_reminder r
+                                  WHERE r.code = w.code AND r.status = %s) AS has_pending_reminder
                    FROM watchlist w
                    LEFT JOIN stock s           ON s.code = w.code
                    LEFT JOIN collect_progress p ON p.code = w.code
+                   LEFT JOIN daily_kline k ON k.code = w.code
+                     AND k.trade_date = (
+                       SELECT MAX(d.trade_date) FROM daily_kline d
+                       WHERE d.code = w.code AND d.close > 0
+                     )
+                   LEFT JOIN extreme_record h ON h.id = (
+                     SELECT e.id FROM extreme_record e
+                     WHERE e.code = w.code AND e.record_type = %s
+                       AND e.trade_date <= k.trade_date
+                     ORDER BY e.trade_date DESC, e.id DESC LIMIT 1
+                   )
+                   LEFT JOIN daily_kline_qfq q ON q.code = w.code AND q.trade_date = k.trade_date
+                   LEFT JOIN daily_kline_qfq qh ON qh.code = w.code AND qh.trade_date = h.trade_date
                    WHERE w.enabled = 1
-                   ORDER BY CAST(SUBSTRING(w.code, 3) AS UNSIGNED), w.code"""
+                   ORDER BY CAST(SUBSTRING(w.code, 3) AS UNSIGNED), w.code""",
+                ("pending", "high"),
             )
-            return cur.fetchall()
+            rows = cur.fetchall()
+            for row in rows:
+                row["has_pending_reminder"] = bool(row["has_pending_reminder"])
+                close, high = row["last_close"], row["latest_high_price"]
+                row["drawdown_percent"] = (
+                    float((high - close) / high * 100)
+                    if close is not None and high is not None and high > 0 else None
+                )
+                for key in ("display_last_close", "display_high_price"):
+                    row[key] = float(row[key]) if row[key] is not None else None
+                row["last_close"] = float(close) if close is not None else None
+                row["latest_high_price"] = float(high) if high is not None else None
+            return rows
     finally:
         conn.close()
 

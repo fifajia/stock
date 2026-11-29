@@ -151,18 +151,8 @@ class CollectorService:
         finally:
             conn.close()
 
-        # 若本批已到最新交易日，顺手刷新复权总因子 K（失败不影响主流程）
-        factor = None
-        if not df.empty:
-            try:
-                last_row = df.iloc[-1]
-                factor = self._refresh_adj_factor(
-                    code,
-                    last_row["trade_date"].strftime("%Y-%m-%d"),
-                    float(last_row["close"]),
-                )
-            except Exception:  # noqa: BLE001 - 因子刷新失败不阻断采集
-                factor = None
+        # 补齐真实前复权缺失日期；已有展示价格保持不变。
+        self.refresh_qfq(code)
 
         return {
             "code": code,
@@ -172,37 +162,47 @@ class CollectorService:
             "last_kline_date": last_date,
             "first_kline_date": first_date,
             "force": force,
-            "adj_factor": factor,
         }
 
-    # ---------------- 复权因子 K ----------------
-    def _refresh_adj_factor(self, code: str, trade_date: str, hfq_close: float) -> float | None:
-        """刷新 stock.adj_factor（当前后复权总因子 K），返回 K 或 None。
-
-        口径: K = 最新交易日 hfq收盘 ÷ 不复权收盘（股票级单个标量）。
-        仅当 trade_date 确为「最新交易日」时更新——用 [trade_date, 今天] 拉不复权
-        日线，若返回的最新日期 == trade_date 才判定成立（历史区间重同步会自然跳过）。
-        不复权数据仅用于计算，不落库。
-        """
-        today = datetime.now().strftime("%Y-%m-%d")
-        raw = self.ds.get_daily_kline(code, trade_date, today, fq="")
-        if raw.empty:
-            return None
-        raw_last = raw.iloc[-1]["trade_date"].strftime("%Y-%m-%d")
-        if raw_last != trade_date:
-            return None  # trade_date 不是最新可达交易日（历史区间同步场景）
-        raw_close = float(raw.iloc[-1]["close"])
-        if raw_close <= 0 or hfq_close <= 0:
-            return None
-        factor = round(hfq_close / raw_close, 6)
+    def refresh_qfq(self, code: str) -> int:
+        """只补齐缺失的展示行情，不覆盖已有前复权价格。"""
+        code = normalize_code(code)
         conn = get_connection()
         try:
             with conn.cursor() as cur:
-                cur.execute("UPDATE stock SET adj_factor=%s WHERE code=%s", (factor, code))
-            conn.commit()
+                cur.execute("SELECT trade_date, open, high, low, close FROM daily_kline WHERE code=%s ORDER BY trade_date", (code,))
+                hfq = cur.fetchall()
         finally:
             conn.close()
-        return factor
+        if not hfq:
+            return 0
+        start, end = str(hfq[0]["trade_date"]), str(hfq[-1]["trade_date"])
+        df = self.ds.get_daily_kline(code, start, end, fq="qfq")
+        qfq = df.to_dict("records")
+        for row in qfq:
+            row["trade_date"] = row["trade_date"].strftime("%Y-%m-%d")
+        if {str(row["trade_date"]) for row in hfq} != {row["trade_date"] for row in qfq}:
+            raise ValueError("前复权行情日期不完整，同步失败")
+        conn = get_connection()
+        try:
+            with conn.cursor() as cur:
+                rows = [(code, row["trade_date"], row["open"], row["high"], row["low"], row["close"], int(row["volume"]), row["source"]) for row in qfq]
+                for i in range(0, len(rows), BATCH_SIZE):
+                    batch = rows[i:i + BATCH_SIZE]
+                    placeholders = ",".join(["(%s, %s, %s, %s, %s, %s, %s, %s)"] * len(batch))
+                    sql = (
+                        "INSERT IGNORE INTO daily_kline_qfq "
+                        "(code, trade_date, open, high, low, close, volume, source) VALUES "
+                        + placeholders
+                    )
+                    cur.execute(sql, [value for row in batch for value in row])
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return len(qfq)
 
     # ---------------- 区间重同步 ----------------
     def resync_kline(self, code: str, start: str, end: str) -> dict[str, Any]:
@@ -244,6 +244,8 @@ class CollectorService:
             raise
         finally:
             conn.close()
+
+        self.refresh_qfq(code)
 
         # 3) 更新进度（重同步后以库中真实边界为准）
         last_date = df["trade_date"].max().strftime("%Y-%m-%d") if not df.empty else None

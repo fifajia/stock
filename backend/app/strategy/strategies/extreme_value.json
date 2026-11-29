@@ -1,19 +1,42 @@
 {
   "strategy_key": "extreme_value",
   "strategy_name": "极值策略",
-  "description": "根据历史日线跟踪极值，记录新高、新低、首次下跌预警和周期切换，每次变化独立保存。",
+  "description": "初始低点上涨达倍数开启周期，深度回撤重置；周期内识别阶段高低点、最大回撤及交易提示。",
   "params": {
     "initial_high_multiple": {
-      "value": 2.2, "default": 2.2, "min": 1, "max": null,
-      "description": "初始最高值倍数：达到初始最低值的该倍数时开启正式周期。必须大于1，无上限。"
+      "value": 2.2,
+      "default": 2.2,
+      "min": 1,
+      "max": null,
+      "description": "首次从初始最低收盘价上涨达到此倍数时开启正式周期，必须大于1。"
     },
     "cycle_reset_drop_percent": {
-      "value": 70, "default": 70, "min": 0, "max": 100,
-      "description": "新周期下跌幅度：从当前最高值下跌达到该百分比时切换周期。70表示下跌70%。必须大于0且小于100。"
+      "value": 70,
+      "default": 70,
+      "min": 0,
+      "max": 100,
+      "description": "收盘从外层周期累计最高收盘价下跌达到此百分比时重置；触发日直接开始新周期。"
+    },
+    "interval_percent": {
+      "value": 25,
+      "default": 25,
+      "min": 0,
+      "max": 100,
+      "description": "周期内部阶段高低点识别阈值，用于高点回撤、低点反弹和下一轮下跌过滤；25表示25%。阶段高低点不会划分新周期，保存后需手工重算。"
     },
     "warning_drop_percent": {
-      "value": 35, "default": 35, "min": 0, "max": 100,
-      "description": "下跌预警幅度：从当前最高值下跌达到该百分比时首次预警。35表示下跌35%。每周期仅一次，必须大于0且小于100。"
+      "value": 35,
+      "default": 35,
+      "min": 0,
+      "max": 100,
+      "description": "周期内首次收盘下穿当时累计最高收盘价对应的回撤线时警戒卖出，默认35%。"
+    },
+    "rebuy_rise_percent": {
+      "value": 4.5,
+      "default": 4.5,
+      "min": 0,
+      "max": null,
+      "description": "卖出后单日收盘涨幅严格超过此值时提示再买入。再买入后，收盘跌破从上次卖出起追踪到的最低收盘价时提示卖出。4.5表示上涨4.5%。必须大于0，无上限。"
     }
   }
 }

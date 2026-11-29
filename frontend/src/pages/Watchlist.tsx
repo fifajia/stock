@@ -1,39 +1,54 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Plus, Search, RefreshCw, CheckCircle2, AlertTriangle, RotateCcw, Download, X, Trash2 } from 'lucide-react'
+import { Plus, Search, CheckCircle2, AlertTriangle, Download, X, Trash2 } from 'lucide-react'
 import { http } from '@/api/client'
 import { Card, Badge, Button, thCls, tdCls } from '@/components/ui/primitives'
 import Modal from '@/components/ui/modal'
-import ResyncDialog from '@/pages/ResyncDialog'
 import SyncLatestDialog from '@/pages/SyncLatestDialog'
 import { useAppStore } from '@/stores/appStore'
+import { useAuthStore } from '@/stores/authStore'
 import type {
   WatchlistItem,
   WatchlistSearchResult,
   WatchlistAddResult,
   StockCandidate,
+  StrategyItem,
 } from '@/types/api'
-import { splitCode, fmtDateTime, HISTORY_START, todayStr } from '@/lib/format'
+import { splitCode, HISTORY_START, todayStr } from '@/lib/format'
 
 /** 股票管理：标的列表 + 新增（实时查询 → 选股 → 设置采集区间 → 入池并同步历史）
- *  数据按需加载：进入页面拉一次 + 手动刷新 + 新增完成后自动刷新，不常驻轮询。
+ *  数据按需加载：进入页面拉一次 + 新增或更新完成后自动刷新，不常驻轮询。
  *  列表按股票代码升序（后端排序）；顶部搜索框支持代码/中文名称过滤。 */
 export default function Watchlist() {
+  const canOperate = useAuthStore((state) => state.user?.role === 'operator')
   const setActivePage = useAppStore((s) => s.setActivePage)
   const setStock = useAppStore((s) => s.setStock)
   const setPeriod = useAppStore((s) => s.setPeriod)
   const [list, setList] = useState<WatchlistItem[] | null>(null)
+  const [thresholds, setThresholds] = useState<{ label: string; value: number }[]>([])
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
   const [open, setOpen] = useState(false)
-  const [resyncTarget, setResyncTarget] = useState<WatchlistItem | null>(null)
   const [syncOpen, setSyncOpen] = useState(false)
   const [q, setQ] = useState('')
   const [selectedCodes, setSelectedCodes] = useState<string[]>([])
+  const [deleteTargets, setDeleteTargets] = useState<WatchlistItem[]>([])
+  const [deleting, setDeleting] = useState(false)
+  const [deleteErr, setDeleteErr] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      setList(await http.get<WatchlistItem[]>('/watchlist'))
+      const [stocks, strategies] = await Promise.all([
+        http.get<WatchlistItem[]>('/watchlist'),
+        http.get<StrategyItem[]>('/strategies'),
+      ])
+      setList(stocks)
+      const params = strategies.find((strategy) => strategy.strategy_key === 'extreme_value')?.params
+      setThresholds([
+        { label: '警戒跌幅', value: params?.warning_drop_percent?.value },
+        { label: '周期重置跌幅', value: params?.cycle_reset_drop_percent?.value },
+      ].filter((item): item is { label: string; value: number } =>
+        typeof item.value === 'number' && item.value >= 0 && item.value <= 100))
       setSelectedCodes([])
       setErr('')
     } catch (e) {
@@ -64,17 +79,39 @@ export default function Watchlist() {
     })
   }, [list, q])
 
+  const allSelected = filtered.length > 0 && filtered.every((item) => selectedCodes.includes(item.code))
+  const someSelected = filtered.some((item) => selectedCodes.includes(item.code))
+
+  function toggleAllSelected() {
+    const visibleCodes = filtered.map((item) => item.code)
+    setSelectedCodes((current) => allSelected
+      ? current.filter((code) => !visibleCodes.includes(code))
+      : [...new Set([...current, ...visibleCodes])])
+  }
+
   function toggleSelected(code: string) {
     setSelectedCodes((current) => current.includes(code) ? current.filter((item) => item !== code) : [...current, code])
   }
 
-  async function removeStock(item: WatchlistItem) {
-    if (!window.confirm('确定删除「' + (item.name || item.code) + '」及其全部关联数据吗？')) return
+  function closeDelete() {
+    if (deleting) return
+    setDeleteTargets([])
+    setDeleteErr('')
+  }
+
+  async function removeStocks() {
+    if (deleteTargets.length === 0 || deleting || !canOperate) return
+    setDeleting(true)
+    setDeleteErr('')
     try {
-      await http.delete('/watchlist', { code: item.code })
+      await http.delete('/watchlist', { codes: deleteTargets.map((item) => item.code) })
+      void useAppStore.getState().refreshReminderCount()
+      setDeleteTargets([])
       await load()
     } catch (e) {
-      setErr((e as Error).message)
+      setDeleteErr((e as Error).message)
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -87,20 +124,20 @@ export default function Watchlist() {
             <Button
               variant="accent"
               onClick={() => setSyncOpen(true)}
-              disabled={loading || selectedCodes.length === 0}
+              disabled={!canOperate || loading || selectedCodes.length === 0}
               title="仅更新选中的股票到最新数据"
             >
               <Download className="h-4 w-4" /> 更新数据（{selectedCodes.length}）
             </Button>
             <Button
-              variant="outline"
-              onClick={() => void load()}
-              disabled={loading}
-              title="刷新列表"
+              variant="danger"
+              disabled={!canOperate || loading || deleting || selectedCodes.length === 0}
+              onClick={() => { setDeleteErr(''); setDeleteTargets((list ?? []).filter((item) => selectedCodes.includes(item.code))) }}
+              title="永久删除选中的股票及全部关联数据"
             >
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> 刷新
+              <Trash2 className="h-4 w-4" /> 删除（{selectedCodes.length}）
             </Button>
-            <Button onClick={() => setOpen(true)}>
+            <Button disabled={!canOperate} onClick={() => setOpen(true)}>
               <Plus className="h-4 w-4" /> 新增
             </Button>
           </div>
@@ -108,7 +145,7 @@ export default function Watchlist() {
       >
         {err && (
           <div className="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-600">
-            加载失败：{err}（可点右上角「刷新」重试）
+            操作失败：{err}
           </div>
         )}
         {!list ? (
@@ -154,24 +191,45 @@ export default function Watchlist() {
                 <table className="w-full border-collapse">
                   <thead>
                     <tr className="border-b border-slate-100">
-                      <th className={thCls}>股票</th>
-                      <th className={thCls}>数据区间</th>
+                      <th className={thCls}>
+                        <label className="inline-flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            aria-label="全选当前列表"
+                            title="全选或取消选择当前搜索结果"
+                            disabled={!canOperate}
+                            checked={allSelected}
+                            ref={(element) => { if (element) element.indeterminate = someSelected && !allSelected }}
+                            onChange={toggleAllSelected}
+                            className="h-4 w-4 accent-indigo-600"
+                          />
+                          全选
+                        </label>
+                        <span className="ml-3">股票</span>
+                      </th>
+                      <th className={thCls}>回撤幅度</th>
                       <th className={thCls}>状态</th>
-                      <th className={`${thCls} text-right`}>最近更新</th>
+                      <th className={thCls}>数据日期</th>
                       <th className={`${thCls} text-right`}>操作</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filtered.map((w) => {
                       const { num } = splitCode(w.code)
-                      const status = w.collect_status ?? null
+                      const drawdown = w.drawdown_percent
+                      const atHigh = w.last_close != null && w.latest_high_price != null
+                        && w.last_close >= w.latest_high_price
+                      const drawdownWidth = Math.min(100, Math.max(0, drawdown ?? 0))
+                      const drawdownColor = drawdownWidth < 25 ? 'bg-green-200'
+                        : drawdownWidth < 50 ? 'bg-green-300'
+                        : drawdownWidth < 75 ? 'bg-green-400' : 'bg-green-500'
                       return (
                         <tr
                           key={w.code}
                           className="border-b border-slate-50 last:border-0 hover:bg-slate-50/60"
                         >
                           <td className={tdCls}>
-                            <input type="checkbox" checked={selectedCodes.includes(w.code)} onChange={() => toggleSelected(w.code)} className="mr-2 h-4 w-4 accent-indigo-600" />
+                            <input type="checkbox" disabled={!canOperate} checked={selectedCodes.includes(w.code)} onChange={() => toggleSelected(w.code)} className="mr-2 h-4 w-4 accent-indigo-600" />
                             <Badge tone={w.market === 'SH' ? 'info' : w.market === 'SZ' ? 'ok' : 'idle'}>
                               {w.market || '—'}
                             </Badge>
@@ -181,17 +239,36 @@ export default function Watchlist() {
                               <span className="ml-2 text-xs text-slate-400">{w.remark}</span>
                             )}
                           </td>
-                          <td className={`${tdCls} tabular-nums text-slate-500`}>
-                            {w.first_kline_date && w.last_kline_date
-                              ? `${w.first_kline_date} ~ ${w.last_kline_date}`
-                              : '未采集'}
+                          <td className={`${tdCls} whitespace-nowrap tabular-nums`} title="回撤按后复权计算；后附价格为对应交易日的真实前复权收盘价">
+                            {w.drawdown_percent != null && w.last_close != null && w.latest_high_price != null ? (
+                              <span className={`relative inline-flex h-8 w-[200px] items-center overflow-hidden rounded-md ${atHigh ? 'bg-red-50 text-red-700' : 'bg-slate-100 text-green-950'}`}>
+                                {!atHigh && (
+                                  <>
+                                    <span aria-hidden="true" className={`absolute inset-y-0 left-0 ${drawdownColor}`} style={{ width: `${drawdownWidth}%` }} />
+                                    {thresholds.map((threshold) => (
+                                      <span key={threshold.label} title={`${threshold.label} ${threshold.value}%`} aria-label={`${threshold.label} ${threshold.value}%`} className="absolute inset-y-0 border-l border-dashed border-slate-600/70" style={{ left: `${threshold.value}%` }} />
+                                    ))}
+                                  </>
+                                )}
+                                <span className="relative w-16 shrink-0 pl-2 font-medium">{atHigh ? '--' : `${w.drawdown_percent.toFixed(2)}%`}</span>
+                                <span className="relative pr-2 text-xs">
+                                  {w.display_last_close?.toFixed(2) ?? '—'}/{w.display_high_price?.toFixed(2) ?? '—'}
+                                </span>
+                              </span>
+                            ) : <span className="inline-flex h-8 w-[200px] items-center rounded-md bg-slate-100 px-2 text-slate-400">—</span>}
                           </td>
                           <td className={tdCls}>
-                            <CollectStatusBadge status={status} error={w.error_msg} />
+                            {w.has_pending_reminder ? (
+                              <button type="button" className="rounded text-amber-700 underline underline-offset-2 hover:text-amber-900" onClick={() => {
+                                useAppStore.getState().setReminderStock(w.code)
+                                setActivePage('reminders')
+                              }}>提醒</button>
+                            ) : <span className="text-slate-400">正常</span>}
                           </td>
-                          <td className={`${tdCls} text-right tabular-nums text-slate-400`}>
-                            {w.collect_updated_at ? fmtDateTime(w.collect_updated_at) : '-'}
+                          <td className={`${tdCls} tabular-nums text-slate-500`}>
+                            {w.last_kline_date || '未采集'}
                           </td>
+
                           <td className={`${tdCls} text-right`}>
                             <div className="flex justify-end gap-2">
                               <Button
@@ -200,16 +277,6 @@ export default function Watchlist() {
                                 title="查看该股票的日 K 线分析"
                               >
                                 详情
-                              </Button>
-                              <Button
-                                variant="outline"
-                                onClick={() => setResyncTarget(w)}
-                                title="重新同步所选日期区间（区间内先删后写）"
-                              >
-                                <RotateCcw className="h-3.5 w-3.5" /> 重新同步
-                              </Button>
-                              <Button variant="danger" onClick={() => void removeStock(w)} title="删除股票及关联数据">
-                                <Trash2 className="h-3.5 w-3.5" /> 删除
                               </Button>
                             </div>
                           </td>
@@ -224,38 +291,35 @@ export default function Watchlist() {
         )}
       </Card>
 
+      <Modal open={deleteTargets.length > 0} title="删除股票" onClose={closeDelete} width={460}>
+        <div className="space-y-4">
+          <p className="text-sm text-slate-700">
+            确定永久删除所选的 {deleteTargets.length} 只股票吗？
+          </p>
+          <ul className="max-h-40 space-y-1 overflow-y-auto text-sm text-slate-600">
+            {deleteTargets.map((item) => <li key={item.code}>{item.name || item.code}（{item.code}）</li>)}
+          </ul>
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-sm leading-relaxed text-rose-600">
+            <AlertTriangle className="mr-1.5 inline h-4 w-4" />
+            将清除所选标的的全部 K 线、策略结果、极值记录、采集进度和基础信息，此操作不可撤销。
+          </div>
+          {deleteErr && <p role="alert" className="text-sm text-rose-600">删除失败：{deleteErr}</p>}
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" disabled={deleting} onClick={closeDelete}>取消</Button>
+            <Button variant="danger" loading={deleting} disabled={!canOperate} onClick={() => void removeStocks()}>
+              {deleting ? '删除中...' : '确认删除'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
       <AddDialog open={open} onClose={() => setOpen(false)} onChanged={() => void load()} />
-      <ResyncDialog
-        item={resyncTarget}
-        onClose={() => setResyncTarget(null)}
-        onChanged={() => void load()}
-      />
       <SyncLatestDialog
         open={syncOpen}
-        count={selectedCodes.length}
         codes={selectedCodes}
         onClose={() => setSyncOpen(false)}
         onChanged={() => void load()}
       />
     </div>
-  )
-}
-
-/** 采集状态徽标：null/undefined=未采集，pending/running=采集中，success=正常，failed=失败 */
-function CollectStatusBadge({ status, error }: { status: string | null; error?: string }) {
-  if (!status || status === 'pending') {
-    return (
-      <Badge tone="idle" >
-        未采集
-      </Badge>
-    )
-  }
-  if (status === 'running') return <Badge tone="run">采集中</Badge>
-  if (status === 'success') return <Badge tone="ok">正常</Badge>
-  return (
-    <Badge tone="err">
-      <span title={error}>失败</span>
-    </Badge>
   )
 }
 

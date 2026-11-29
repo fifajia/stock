@@ -87,18 +87,16 @@ def get_kline(
 
     conn = get_connection()
     try:
-        # 基础信息（无 stock 记录时返回空串，不阻断）+ 后复权总因子 K
+        # 基础信息（无 stock 记录时返回空串，不阻断）
         name, market = "", ""
-        factor: Optional[float] = 1.0
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT name, market, adj_factor FROM stock WHERE code=%s", (code,)
+                "SELECT name, market FROM stock WHERE code=%s", (code,)
             )
             row = cur.fetchone()
             if row:
                 name = row["name"] or ""
                 market = row["market"] or ""
-                factor = float(row["adj_factor"]) if row["adj_factor"] is not None else 1.0
 
         conds, params = ["code=%s"], [code]
         if start:
@@ -119,6 +117,12 @@ def get_kline(
             )
             rows = cur.fetchall()
 
+        with conn.cursor() as cur:
+            cur.execute("SELECT trade_date, open, high, low, close, volume FROM daily_kline_qfq WHERE code=%s ORDER BY trade_date", (code,))
+            qfq_by_date = {row["trade_date"]: row for row in cur.fetchall()}
+        paired = [qfq_by_date[row["trade_date"]] for row in rows if row["trade_date"] in qfq_by_date]
+        qfq_error = None if len(paired) == len(rows) else "前复权行情未完整同步，请在股票管理中更新数据"
+
         total = len(rows)
         # 取最近 limit 根（需保持升序）
         if limit and total > limit:
@@ -137,6 +141,10 @@ def get_kline(
             }
             for r in rows
         ]
+        qfq_items = [
+            {**item, **{key: float(qfq_by_date[row["trade_date"]][key]) for key in ("open", "high", "low", "close")}}
+            for item, row in zip(items, rows) if row["trade_date"] in qfq_by_date
+        ] if not qfq_error else []
         first = items[0]["trade_date"] if items else None
         last = items[-1]["trade_date"] if items else None
         return {
@@ -147,8 +155,8 @@ def get_kline(
             "last_date": last,
             "total": total,
             "count": len(items),
-            # 后复权总因子 K（查看前复权视图时 OHLC ÷K；指数=1）
-            "factor": factor,
+            "qfq_items": qfq_items,
+            "qfq_error": qfq_error,
             "items": items,
         }
     finally:

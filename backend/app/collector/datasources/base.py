@@ -13,7 +13,7 @@ class DataSource(ABC):
         """获取股票列表（代码、名称、市场等）"""
 
     @abstractmethod
-    def get_daily_kline(self, code: str, start: str, end: str) -> pd.DataFrame:
+    def get_daily_kline(self, code: str, start: str, end: str, fq: str = "hfq") -> pd.DataFrame:
         """获取日线 K 线（OHLCV）"""
 
     @abstractmethod

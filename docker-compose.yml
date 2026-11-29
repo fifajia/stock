@@ -1,32 +1,83 @@
+name: stock
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   mysql:
-    image: mysql:8.0
-    container_name: stock-mysql
+    image: mysql:8.4
+    restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: stock123
+      TZ: Asia/Shanghai
+      MYSQL_ROOT_PASSWORD: ${STOCK_MYSQL_ROOT_PASSWORD:?Set STOCK_MYSQL_ROOT_PASSWORD in deploy/compose.env}
       MYSQL_DATABASE: stock
-    ports:
-      - "3306:3306"
+      MYSQL_USER: stock_app
+      MYSQL_PASSWORD: ${STOCK_MYSQL_PASSWORD:?Set STOCK_MYSQL_PASSWORD in deploy/compose.env}
     volumes:
       - mysql_data:/var/lib/mysql
-      - ./backend/sql/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
-    command: --default-authentication-plugin=mysql_native_password
+      - ./backend/sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=TCP -h127.0.0.1 -u"$${MYSQL_USER}" --database=stock -e 'SELECT id FROM app_user LIMIT 0' >/dev/null 2>&1
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    logging: *logging
 
   backend:
     build: ./backend
-    container_name: stock-backend
+    restart: unless-stopped
     depends_on:
-      - mysql
+      mysql:
+        condition: service_healthy
     environment:
+      TZ: Asia/Shanghai
       STOCK_MYSQL_HOST: mysql
       STOCK_MYSQL_PORT: "3306"
-      STOCK_MYSQL_USER: root
-      STOCK_MYSQL_PASSWORD: stock123
+      STOCK_MYSQL_USER: stock_app
+      STOCK_MYSQL_PASSWORD: ${STOCK_MYSQL_PASSWORD:?Set STOCK_MYSQL_PASSWORD in deploy/compose.env}
       STOCK_MYSQL_DB: stock
+      STOCK_SESSION_COOKIE_SECURE: ${STOCK_SESSION_COOKIE_SECURE:-false}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          from app.db.connection import get_connection;
+          urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).close();
+          conn = get_connection();
+          conn.ping(reconnect=False);
+          conn.close()
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    logging: *logging
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
     ports:
-      - "8000:8000"
-    volumes:
-      - ./backend:/app
+      - "${STOCK_HTTP_BIND:-0.0.0.0}:${STOCK_HTTP_PORT:-8899}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    logging: *logging
 
 volumes:
   mysql_data:
+    name: stock_mysql_data

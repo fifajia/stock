@@ -1,0 +1,340 @@
+"""真实SQL事务回归：只保留最新新增点、前复权快照和人工确认。"""
+import sqlite3
+from datetime import date, datetime
+from unittest.mock import MagicMock, patch
+
+import pandas as pd
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from app.api.operation_reminders import BatchConfirmationRequest, ConfirmationRequest, confirm_reminder, confirm_reminders, pending_count
+from app.api.strategy import get_extreme_results
+from app.core.auth import COOKIE_NAME, User, csrf_token, current_user
+from app.main import app
+from app.strategy.strategies.extreme_value import ExtremeValueStrategy
+
+CODE = "sh600000"
+USER = User(id=1, username="operator", role="operator")
+
+
+@pytest.fixture
+def database():
+    db = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES, check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE stock (code TEXT PRIMARY KEY, name TEXT);
+        INSERT INTO stock VALUES ('sh600000', '浦发银行'), ('sz000001', '平安银行'), ('sh600001', '测试股票');
+        CREATE TABLE app_user (id INTEGER PRIMARY KEY, username TEXT);
+        INSERT INTO app_user VALUES (1, 'operator');
+        CREATE TABLE daily_kline (code TEXT, trade_date DATE, close NUMERIC);
+        CREATE TABLE daily_kline_qfq (code TEXT, trade_date DATE, close NUMERIC);
+        CREATE TABLE extreme_record (
+            id INTEGER PRIMARY KEY, code TEXT, trade_date DATE, record_type TEXT,
+            price NUMERIC, close_price NUMERIC, reason TEXT, cycle_no INTEGER,
+            is_latest_extreme INTEGER, recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE operation_reminder (
+            id INTEGER PRIMARY KEY, code TEXT, strategy_key TEXT, trade_date DATE,
+            reminder_type TEXT, price NUMERIC, reason TEXT, status TEXT DEFAULT 'pending',
+            confirmed_by INTEGER, confirmed_at TIMESTAMP, created_at TIMESTAMP,
+            UNIQUE(code, strategy_key, trade_date)
+        );
+    """)
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    sql_cursor = db.cursor()
+
+    def execute(sql, params=()):
+        sql_cursor.execute(sql.replace("%s", "?").replace(" FOR UPDATE", ""), params)
+        cursor.rowcount = sql_cursor.rowcount
+
+    cursor.execute.side_effect = execute
+    cursor.executemany.side_effect = lambda sql, rows: sql_cursor.executemany(sql.replace("%s", "?"), rows)
+    cursor.fetchone.side_effect = lambda: (dict(row) if (row := sql_cursor.fetchone()) is not None else None)
+    cursor.fetchall.side_effect = lambda: [dict(row) for row in sql_cursor.fetchall()]
+    conn.commit.side_effect = db.commit
+    conn.rollback.side_effect = db.rollback
+    with patch("app.strategy.strategies.extreme_value.get_connection", return_value=conn), \
+         patch("app.api.strategy.get_connection", return_value=conn), \
+         patch("app.api.operation_reminders.get_connection", return_value=conn):
+        yield db, conn
+    db.close()
+
+
+def calculate(db, prices, *, display_prices=None, code=CODE):
+    days = pd.date_range("2020-01-01", periods=len(prices))
+    db.execute("DELETE FROM daily_kline WHERE code = ?", (code,))
+    db.execute("DELETE FROM daily_kline_qfq WHERE code = ?", (code,))
+    db.executemany("INSERT INTO daily_kline VALUES (?, ?, ?)",
+                   [(code, day.date(), price) for day, price in zip(days, prices)])
+    db.executemany("INSERT INTO daily_kline_qfq VALUES (?, ?, ?)",
+                   [(code, day.date(), price) for day, price in
+                    zip(days, display_prices if display_prices is not None else [p / 10 + 1 for p in prices])])
+    db.commit()
+    return ExtremeValueStrategy().calculate_and_save(pd.DataFrame({"trade_date": days, "close": prices}), {"code": code})
+
+
+def reminders(db):
+    return [dict(row) for row in db.execute("SELECT * FROM operation_reminder ORDER BY trade_date")]
+
+
+def test_first_calculation_only_saves_last_b_after_multiple_b_s(database):
+    db, _ = database
+    calculate(db, [40, 100, 65, 68, 64, 67])
+    rows = reminders(db)
+    assert len(rows) == 1
+    assert (rows[0]["trade_date"], rows[0]["reminder_type"], rows[0]["price"]) == (date(2020, 1, 6), "rebuy", 7.7)
+    assert rows[0]["status"] == "pending"
+    assert rows[0]["confirmed_at"] is None
+    assert rows[0]["confirmed_by"] is None
+    assert "strategy_params" not in rows[0]
+
+
+def test_no_bs_writes_nothing_and_next_calculation_starts_normally(database):
+    db, _ = database
+    calculate(db, [40, 100])
+    assert reminders(db) == []
+    calculate(db, [40, 100, 65])
+    assert len(reminders(db)) == 1
+    assert reminders(db)[0]["reminder_type"] == "warning_sell"
+
+
+def test_later_calculation_adds_only_latest_new_point(database):
+    db, _ = database
+    calculate(db, [40, 100, 65])
+    calculate(db, [40, 100, 65, 68, 64, 67])
+    rows = reminders(db)
+    assert [row["trade_date"] for row in rows] == [date(2020, 1, 3), date(2020, 1, 6)]
+    assert [row["status"] for row in rows] == ["ignored", "pending"]
+    assert rows[0]["confirmed_by"] is None
+    assert rows[0]["confirmed_at"] is None
+    assert pending_count() == {"pending_count": 1}
+
+
+@pytest.mark.parametrize("status", ["pending", "completed", "ignored"])
+def test_recalculation_does_not_modify_or_duplicate_existing_reminder(database, status):
+    db, _ = database
+    calculate(db, [40, 100, 65, 68, 64, 67])
+    row = reminders(db)[0]
+    if status != "pending":
+        confirm_reminder(row["id"], ConfirmationRequest(status=status), USER)
+    original = reminders(db)
+    calculate(db, [40, 100, 65, 68, 64, 67], display_prices=[10, 20, 30, 40, 50, 60])
+    assert reminders(db) == original
+    # 收缩历史、改变旧信号都不回退去重边界。
+    calculate(db, [40, 100, 65, 68, 64])
+    assert reminders(db) == original
+
+
+def test_reset_produces_latest_clear_sell_and_cross_cycle_only_one(database):
+    db, _ = database
+    calculate(db, [40, 100, 65, 68, 30])
+    row = reminders(db)[0]
+    assert (row["trade_date"], row["reminder_type"], row["price"]) == (date(2020, 1, 5), "clear_sell", 4)
+    assert "70%" in row["reason"]
+    assert row["reason"] == next(event["display_reason"] for event in get_extreme_results(CODE)["records"]
+                                 if event["record_type"] == "cycle_reset")
+
+
+def test_floor_reason_matches_details_and_uses_real_qfq_price(database):
+    db, _ = database
+    calculate(db, [40, 100, 65, 60, 63, 59], display_prices=[5, 11, 7.5, 7, 7.3, 6.9])
+    row = reminders(db)[0]
+    event = next(event for event in get_extreme_results(CODE)["records"]
+                 if event["record_type"] == "warning" and event["trade_date"] == "2020-01-06")
+    assert row["reason"] == event["display_reason"] == "跌破前期低点（7.00-2020-01-04）"
+    assert row["price"] == 6.9
+
+
+def test_missing_qfq_rolls_back_strategy_and_notification(database):
+    db, conn = database
+    calculate(db, [40, 100])
+    original = [dict(row) for row in db.execute("SELECT * FROM extreme_record")]
+    with pytest.raises(ValueError, match="真实前复权价格"):
+        calculate(db, [40, 100, 65], display_prices=[5, 11])
+    assert reminders(db) == []
+    assert [dict(row) for row in db.execute("SELECT * FROM extreme_record")] == original
+    conn.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize("status", ["completed", "ignored"])
+def test_confirmation_sets_server_time_and_cannot_be_changed(database, status):
+    db, _ = database
+    calculate(db, [40, 100, 65])
+    reminder_id = reminders(db)[0]["id"]
+    fixed = datetime(2026, 11, 28, 5, 30)
+    with patch("app.api.operation_reminders.utcnow", return_value=fixed):
+        result = confirm_reminder(reminder_id, ConfirmationRequest(status=status), USER)
+    assert result["confirmed_at"] == "2026-11-28T05:30:00+00:00"
+    assert result["confirmed_username"] == "operator"
+    assert result["confirmed_by"] == 1
+    original = reminders(db)
+    with pytest.raises(HTTPException) as error:
+        confirm_reminder(reminder_id, ConfirmationRequest(status="completed"), USER)
+    assert error.value.status_code == 409
+    assert reminders(db) == original
+
+
+def test_list_filters_pagination_and_reader_access(database):
+    db, _ = database
+    calculate(db, [40, 100, 65])
+    confirm_reminder(reminders(db)[0]["id"], ConfirmationRequest(status="completed"), USER)
+    calculate(db, [40, 100, 65, 68])
+    calculate(db, [40, 100, 30], code="sz000001")
+    app.dependency_overrides[current_user] = lambda: User(id=2, username="reader", role="reader")
+    try:
+        with TestClient(app) as client:
+            result = client.get("/api/operation-reminders?page_size=1").json()
+            assert (result["total"], result["pending_count"], len(result["items"])) == (3, 2, 1)
+            assert result["items"][0]["trade_date"] == "2020-01-04"
+            result = client.get("/api/operation-reminders?status=completed&code=600000").json()
+            assert result["total"] == 1 and result["items"][0]["confirmed_at"] is not None
+            result = client.get("/api/operation-reminders?reminder_type=clear_sell").json()
+            assert result["total"] == 1 and result["items"][0]["code"] == "sz000001"
+            assert client.get("/api/operation-reminders?page=0").status_code == 422
+            assert client.get("/api/operation-reminders?code=invalid").status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_operator_confirmation_route_and_missing_record(database):
+    db, _ = database
+    calculate(db, [40, 100, 65])
+    app.dependency_overrides[current_user] = lambda: USER
+    token = "a" * 43
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(COOKIE_NAME, token)
+            headers = {"X-CSRF-Token": csrf_token(token)}
+            response = client.patch("/api/operation-reminders/1/status", json={"status": "completed"}, headers=headers)
+            assert response.status_code == 200 and response.json()["confirmed_at"]
+            assert client.patch("/api/operation-reminders/1/status", json={"status": "pending"}, headers=headers).status_code == 422
+            assert client.patch("/api/operation-reminders/999/status", json={"status": "ignored"}, headers=headers).status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+
+
+def create_three_reminders(db):
+    calculate(db, [40, 100, 65])
+    calculate(db, [40, 100, 65, 68], code="sh600001")
+    calculate(db, [40, 100, 30], code="sz000001")
+    return [row["id"] for row in reminders(db)]
+
+
+@pytest.mark.parametrize("status", ["completed", "ignored"])
+def test_batch_confirmation_deduplicates_and_sets_same_time(database, status):
+    db, _ = database
+    first, second, third = create_three_reminders(db)
+    fixed = datetime(2026, 11, 28, 7, 15)
+    with patch("app.api.operation_reminders.utcnow", return_value=fixed):
+        result = confirm_reminders(BatchConfirmationRequest(ids=[second, first, second], status=status), USER)
+    assert result == {"ids": sorted([first, second]), "status": status, "updated": 2,
+                      "confirmed_at": "2026-11-28T07:15:00+00:00"}
+    rows = {row["id"]: row for row in reminders(db)}
+    for reminder_id in (first, second):
+        assert rows[reminder_id]["status"] == status
+        assert rows[reminder_id]["confirmed_by"] == USER.id
+        assert rows[reminder_id]["confirmed_at"] == fixed
+    assert rows[third]["status"] == "pending"
+    assert pending_count() == {"pending_count": 1}
+
+
+@pytest.mark.parametrize("problem", ["missing", "completed", "ignored"])
+def test_batch_rejects_invalid_selection_without_partial_confirmation(database, problem):
+    db, conn = database
+    first, second, _ = create_three_reminders(db)
+    if problem == "missing":
+        second = 999
+    else:
+        confirm_reminder(second, ConfirmationRequest(status=problem), USER)
+    original = reminders(db)
+    with pytest.raises(HTTPException) as error:
+        confirm_reminders(BatchConfirmationRequest(ids=[first, second], status="completed"), USER)
+    assert error.value.status_code == (404 if problem == "missing" else 409)
+    assert reminders(db) == original
+    conn.rollback.assert_called_once()
+
+
+def test_batch_write_failure_rolls_back_all_updates(database):
+    db, conn = database
+    ids = create_three_reminders(db)
+    db.executescript("""
+        CREATE TRIGGER reject_second_confirmation BEFORE UPDATE ON operation_reminder
+        WHEN OLD.id = 2 BEGIN SELECT RAISE(ABORT, 'confirmation failed'); END;
+    """)
+    original = reminders(db)
+    with pytest.raises(sqlite3.IntegrityError, match="confirmation failed"):
+        confirm_reminders(BatchConfirmationRequest(ids=ids, status="ignored"), USER)
+    assert reminders(db) == original
+    conn.rollback.assert_called_once()
+
+
+def test_batch_route_and_pending_count_for_reader_and_operator(database):
+    db, _ = database
+    ids = create_three_reminders(db)
+    token = "a" * 43
+    try:
+        with TestClient(app) as client:
+            app.dependency_overrides[current_user] = lambda: User(id=2, username="reader", role="reader")
+            assert client.get("/api/operation-reminders/pending-count").json() == {"pending_count": 3}
+            app.dependency_overrides[current_user] = lambda: USER
+            client.cookies.set(COOKIE_NAME, token)
+            headers = {"X-CSRF-Token": csrf_token(token)}
+            response = client.patch("/api/operation-reminders/status", json={"ids": ids, "status": "completed"}, headers=headers)
+            assert response.status_code == 200
+            assert response.json()["updated"] == 3
+            assert client.get("/api/operation-reminders/pending-count").json() == {"pending_count": 0}
+            assert client.patch("/api/operation-reminders/status", json={"ids": ids, "status": "ignored"}, headers=headers).status_code == 409
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize("ids", [[], [0], [-1], [True], [1.5], ["1"], list(range(1, 102))])
+def test_batch_invalid_ids_are_rejected(ids):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        BatchConfirmationRequest(ids=ids, status="completed")
+
+
+@pytest.mark.parametrize("status", ["completed", "ignored"])
+def test_new_signal_preserves_manually_confirmed_reminders(database, status):
+    db, _ = database
+    calculate(db, [40, 100, 65])
+    confirm_reminder(reminders(db)[0]["id"], ConfirmationRequest(status=status), USER)
+    original = reminders(db)[0]
+    calculate(db, [40, 100, 65, 68])
+    assert reminders(db)[0] == original
+    assert reminders(db)[1]["status"] == "pending"
+
+
+def test_new_signal_ignores_all_old_pending_only_for_same_stock(database):
+    db, _ = database
+    calculate(db, [40, 100, 65])
+    calculate(db, [40, 100, 65], code="sz000001")
+    db.execute(
+        "INSERT INTO operation_reminder (code, strategy_key, trade_date, status) VALUES (?, ?, ?, ?)",
+        (CODE, "extreme_value", date(2020, 1, 2), "pending"),
+    )
+    db.commit()
+    calculate(db, [40, 100, 65, 68])
+    rows = reminders(db)
+    assert [row["status"] for row in rows if row["code"] == CODE] == ["ignored", "ignored", "pending"]
+    assert [row["status"] for row in rows if row["code"] == "sz000001"] == ["pending"]
+
+
+def test_insert_failure_rolls_back_auto_ignore_and_strategy(database):
+    db, conn = database
+    calculate(db, [40, 100, 65])
+    original = reminders(db)
+    original_events = [dict(row) for row in db.execute("SELECT * FROM extreme_record")]
+    db.executescript("""
+        CREATE TRIGGER reject_new_reminder BEFORE INSERT ON operation_reminder
+        BEGIN SELECT RAISE(ABORT, 'reminder insert failed'); END;
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="reminder insert failed"):
+        calculate(db, [40, 100, 65, 68])
+    assert reminders(db) == original
+    assert [dict(row) for row in db.execute("SELECT * FROM extreme_record")] == original_events
+    conn.rollback.assert_called_once()

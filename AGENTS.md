@@ -3,7 +3,7 @@
 > AI 协作助手的项目说明书。协作前先读本文件，理解技术栈、目录结构、数据口径、
 > 开发纪律与协作红线，避免误操作。
 >
-> 与本文件配套的**最终交付文档**在 `docs/`（01 技术 / 02 插件架构 / 03 数据库 / 04 运维 / 05 策略需求）。
+> 与本文件配套的**最终交付文档**在 `docs/`（01 技术 / 02 插件架构 / 03 数据库 / 04 运维 / 05 策略需求 / 06 服务器部署）。
 > 本文件**不再重复**这些文档的内容，遇到细节请直接 `Read` 对应文件；本文件保留的
 > 是 AI 协作出错的常见场景：速查表、定位索引、协作禁令。
 
@@ -64,9 +64,9 @@
 | 状态 | Zustand（`stores/appStore.ts` 切页） | 不用 react-router |
 | 请求 | fetch 封装（`api/client.ts`） | 不用 TanStack Query |
 | DB | MySQL 8.x | 本机 8.4.9，`127.0.0.1:3306` / `stock` / `root` 空密码，服务 `MySQL84` |
-| Python | 本机 `D:\program\python\python.exe`（3.13.x） | **不用** WorkBuddy 管理版/venv |
+| Python | Windows：`D:\program\python\python.exe`；WSL：项目根目录 `.venv`（>=3.11） | 不用 WorkBuddy 管理版 |
 | Node | 本机 `D:\program\node`（v22.22.2） | 同上 |
-| 依赖管理 | 装到本机 `D:\program` 环境，不污染系统 | 见 §9.2 红线 |
+| 依赖管理 | Windows 装到 `D:\program`；WSL 后端装到项目 `.venv`，前端装到 `frontend/node_modules` | 不污染系统，见 §9.2 红线 |
 
 > 详细的选型理由、技术选型与整体架构 → 详见 `docs/01-技术选型与整体架构设计.md`。
 
@@ -105,7 +105,7 @@ stock/
 | `main.py` | FastAPI 入口：注册各 router、lifespan 启停调度器、健康检查 |
 | `api/` | REST 路由，**一个功能一个文件**（如 collect / kline / watchlist） |
 | `collector/` | 数据采集与基础数据服务；`datasources/` 下放数据源插件（base.py 抽象 + 各实现） |
-| `strategy/` | 策略引擎；`strategies/` 下放策略插件（base.py 抽象 + 各策略实现） |
+| `strategy/` | 策略引擎；`strategies/` 下放策略插件（base.py 抽象 + 各策略实现）；`reminders.py` 保存最新买卖操作提醒 |
 | `audit/` | 操作审计日志 |
 | `schemas/` | Pydantic 请求/响应模型 |
 | `db/` | 数据库连接与 SQL（`connection.py` 提供 `get_connection()`） |
@@ -132,26 +132,35 @@ stock/
 | 文件 | 含义 |
 |---|---|
 | `backend/app/main.py` | 应用入口，挂载 router + 启停调度器 |
+| `backend/app/backfill_qfq.py` | 管理员先执行 `backend/sql/qfq_prices.sql` 建表，再补齐历史：后端目录运行 `.venv` Python 的 `-m app.backfill_qfq`，不改策略结果 |
 | `backend/app/core/config.py` | 全局配置（`STOCK_*` 环境变量） |
+| `backend/app/core/auth.py` | 密码哈希、会话认证、只读/可操作权限与 CSRF 校验 |
+| `backend/app/api/auth.py` | 登录、当前用户、退出接口 |
+| `backend/app/manage_users.py` | 命令行创建、重置密码、设置角色和停用账号 |
 | `backend/app/db/connection.py` | 数据库连接（`get_connection()`） |
+| `backend/app/api/operation_reminders.py` | 操作提醒查询、完成/忽略确认；建表用 `backend/sql/operation_reminders.sql` |
+| `backend/app/strategy/reminders.py` | 最新B/S提醒选择与前复权文案快照；与策略事件同事务保存 |
+| `frontend/src/pages/OperationReminders.tsx` | 操作提醒筛选、分页、确认与K线定位 |
 | `backend/app/collector/datasources/base.py` | 数据源抽象接口 `DataSource` |
 | `backend/app/collector/datasources/tencent_ws.py` | 腾讯自选股实现 + `normalize_code` 代码归一化 |
 | `backend/app/collector/service.py` | 采集服务 `CollectorService`（断点续传/幂等落库/重同步） |
 | `backend/app/strategy/strategies/base.py` | 策略抽象 `Strategy` + `StrategyResult` |
 | `backend/app/tasks/scheduler.py` | APScheduler 定时任务 + 跨进程单例锁 |
-| `backend/sql/schema.sql` | 建表脚本（11 表 + 1 视图，幂等可重跑） |
+| `backend/sql/schema.sql` | 完整建表脚本（含认证表，幂等可重跑）；已有库新增认证使用 `backend/sql/auth.sql` |
 | `frontend/src/api/client.ts` | 统一 fetch 封装 |
 | `frontend/src/stores/appStore.ts` | Zustand 全局状态（切页 / 当前标的 / 周期） |
 | `frontend/src/lib/kline.ts` | K 线数据转换、周/月 K 重采样、格式化 |
 | `frontend/src/types/api.ts` | 后端接口类型定义 |
 | `stock.ps1` / `stock.bat` | 服务管理脚本（详见 `docs/04`） |
+| `docker-compose.yml`、`deploy/compose.env.example`、`deploy/nginx.conf`、前后端 `Dockerfile` | 服务器 Compose 发布：Nginx 静态页面及同源 API、后端、MySQL；固定项目名 stock，数据卷 stock_mysql_data，仅发布宿主机 HTTP 8899（容器内 80），支持 IP 加端口访问。初始化、数据库账号、平台账号和完整建表 SQL 见 `docs/06-腾讯云Compose部署说明.md`；本机保持原有裸启方式 |
+| `stock.sh` | WSL 服务管理：菜单与 start/stop/restart/status；`users` 转发账号维护命令，共用后端的 Python 和数据库连接配置；后端和 Lagun 共用 `STOCK_PYTHON`（默认 `.venv/bin/python`）；MySQL 默认连接 Windows 主机的 WSL 网关地址 |
 
 ### 3.5 模块实现状态
 
 - **已实现**：采集、K 线查询、股票管理、基础信息同步、数据源适配器；
-  前端 Watchlist / Analysis / Strategies 页面。
-- **部分实现**：`strategy` 已提供简化参数模板、列表/保存 API 与极值参数表单；极值算法生成独立事件，并提供事务保存方法。策略跑批、计算入口、K线标点和其他策略实现仍待接入。
-- **暂不包含**：行情概览、实时监控、报警记录、数据采集、操作日志模块已移除，后续按需求重新添加。
+  前端 Watchlist / Analysis / Strategies / OperationReminders 页面；账号登录、退出、数据库会话与 reader/operator 权限；买卖操作提醒及完成/忽略确认。
+- **部分实现**：`strategy` 已提供参数配置、极值独立事件事务保存、单股手工计算/查询 API；股票分析页提供周期倒序表格、事件明细与 K 线区间/高低点/警戒标记。当前仅注册极值策略；定期股票池跑批和其他策略实现仍待接入。
+- **暂不包含**：行情概览、实时监控、数据采集、操作日志模块已移除，后续按需求重新添加。
 
 ### 3.6 功能/需求 → 文件快速定位（动手前先查这张表，不必全项目搜索）
 
@@ -160,6 +169,7 @@ stock/
 | 你要做什么 | 去改哪里 |
 |---|---|
 | 新增/修改 REST 接口 | `backend/app/api/<功能>.py` → `backend/app/main.py` 注册 router |
+| 登录、角色、账号维护 | `backend/app/api/auth.py`、`backend/app/core/auth.py`、`backend/app/manage_users.py`；前端 `pages/Login.tsx`、`stores/authStore.ts` |
 | 新增数据源 | `backend/app/collector/datasources/<新源>.py`（继承 DataSource）→ `core/config.py` 切 datasource |
 | 新增策略 | `backend/app/strategy/strategies/<策略>.py`（继承 Strategy）+ `backend/app/strategy/registry.py` 注册配置元数据 → `sql/schema.sql` 的 `strategy` 表插记录 |
 | 改采集/落库/断点续传 | `backend/app/collector/service.py` |
@@ -169,6 +179,7 @@ stock/
 | 改数据库表结构 | `backend/sql/schema.sql`（+ 用到该表的 service/api 内 SQL） |
 | 改前端页面 | `frontend/src/pages/<页面>.tsx` |
 | 改策略配置中心 | `backend/app/api/strategy.py` + `backend/app/strategy/registry.py` + `frontend/src/pages/Strategies.tsx` |
+| 改买卖操作提醒 | `backend/app/strategy/reminders.py`、`backend/app/api/operation_reminders.py`、`frontend/src/pages/OperationReminders.tsx` |
 | 改 K 线图/指标 | `frontend/src/components/kline/KLineChart.tsx` + `frontend/src/lib/kline.ts` |
 | 改接口类型定义 | `frontend/src/types/api.ts` |
 | 改请求封装/代理 | `frontend/src/api/client.ts`（代理在 `frontend/vite.config.ts`） |
@@ -176,8 +187,11 @@ stock/
 | 改侧边导航/加页面入口 | `frontend/src/nav.ts` + `frontend/src/App.tsx` |
 | 改格式化/工具函数 | `frontend/src/lib/format.ts` / `frontend/src/lib/kline.ts` |
 | 改服务启动/端口/日志 | `stock.ps1` / `stock.bat` |
+| 改服务器发布配置 | `docker-compose.yml`、`deploy/`、前后端 `Dockerfile`；同步 `docs/06-腾讯云Compose部署说明.md`，不改本机裸启配置 |
+| 一键部署及初始化校验 | `deploy/deploy.sh`、`deploy/bootstrap.py`；服务器目录 `/home/project/stock`，动态定位项目；生成独立数据库密码，空账号库创建 admin，已有账号保留；详细步骤与启停命令见 `docs/06` |
+| 改初始化建表 SQL | `backend/sql/schema.sql`；同步 `docs/06-腾讯云Compose部署说明.md` 第 10 节的完整 SQL，避免部署文档与脚本不一致 |
 
-策略参数模板位于 `backend/app/strategy/strategies/extreme_value.json`；外层为策略信息和 params，参数仅含 value/default/min/max/description。各策略独立结果表，极值结果通过 `ExtremeValueStrategy.calculate_and_save` 事务保存，计算API和K线标点后续接入。
+策略参数模板位于 `backend/app/strategy/strategies/extreme_value.json`。全部使用收盘价；周期仅由初始低点上涨2.2倍开始、累计高收盘回撤70%重置，cycle_no只在重置时递增。25%只识别周期内阶段高低点，不新增周期或子区间。highs/lows返回阶段极值，high/low引用本周期最高最低，统一high/low类型去重。明细回撤使用最近在先的阶段高点或周期起始点，涨幅使用两个阶段高点之间的最低阶段低点，不增加确认日与基准字段。警戒35%、再买入4.5%。单股入口components/kline/ExtremeResults.tsx、图层KLineChart.tsx，规则见docs/05。
 
 **B. 页面 ↔ 接口 ↔ 后端文件（改前端先看它调的谁）**
 
@@ -185,8 +199,10 @@ stock/
 
 | 前端页面 | 调用的接口 | 后端实现 |
 |---|---|---|
-| 股票池 `pages/Watchlist.tsx` | `/api/watchlist` 增删查、`/search`、`/resync`、`/sync-latest` | `api/watchlist.py` → `collector/service.py` |
-| 股票分析 `pages/Analysis.tsx` | `/api/kline/list`、`/api/kline/{code}` | `api/kline.py` |
+| 登录 `pages/Login.tsx`、顶部退出 | `POST /api/auth/login`、`GET /api/auth/me`、`POST /api/auth/logout` | `api/auth.py`；业务接口统一登录校验，写操作仅 `operator` 可用 |
+| 操作提醒 `pages/OperationReminders.tsx`、左侧菜单气泡 | `GET /api/operation-reminders`、`GET /api/operation-reminders/pending-count`、`PATCH /api/operation-reminders/{id}/status`、`PATCH /api/operation-reminders/status` | `api/operation_reminders.py`；待确认/已处理/忽略，支持当前页勾选批量确认，整批事务保存确认人和时间；气泡完整加载时查询，单条/批量确认复用列表数量（失败则单独查）；手工计算、逐股更新后的计算、删除股票成功后统一调用 appStore.refreshReminderCount，不轮询。每股每次计算最多新增最新B/S一条，不补发已有提醒日期及之前的历史点位 |
+| 股票池 `pages/Watchlist.tsx` | `/api/watchlist` 增删查（列表返回最新收盘价、最近策略高点、回撤幅度及 has_pending_reminder；状态列在日期前，状态显示提醒/正常，点击提醒跳转到该股待确认提醒）、`/search`、`/resync`、`/sync-latest`；批量删除传入非空 codes 数组，在同一事务中清除所选标的的基础信息、股票池记录、采集进度、K 线、策略结果、极值事件 | `api/watchlist.py` → `collector/service.py`；`SyncLatestDialog.tsx` 逐股同步后调用极值策略计算接口，实时展示同步/计算状态 |
+| 股票分析 `pages/Analysis.tsx` | `/api/kline/list`、`/api/kline/{code}`、`POST /api/strategies/extreme_value/calculate/{code}`、`GET /api/strategies/extreme_value/results/{code}` | `api/kline.py`、`api/strategy.py`；单股手工计算、25%收盘大区间、多低点及回撤、跌幅及反弹比例与K线标记；结果查询从本地日线返回 `last_date` 和 `last_close` 供周期表展示 |
 
 **C. 问题排查 → 先看哪（不改代码也能定位）**
 
@@ -215,7 +231,12 @@ stock/
 | 5 | `collect_progress` | 采集进度（断点续传，PK `code`） | 千级 |
 | 6 | `strategy` | 策略运行时配置（PK `strategy_key`） | 十级 |
 | 7 | `strategy_result` | 策略结果 + 阈值（两阶段监控枢纽） | 十万级 |
-| 8 | `extreme_record` | 极值策略独立触发记录，无周期编号，单一 recorded_at 时间 | 千级至十万级 |
+| 8 | `extreme_record` | 极值事件，cycle_no 周期编号、is_latest_extreme 最终高低点标记，原有字段保持不变；旧表用 backend/sql/extreme_record_intervals.sql 后重算 | 千级至十万级 |
+| 9 | `app_user` | 登录账号、密码哈希、角色（reader/operator）、启用状态及失败冷却 | 个位至十级 |
+| 10 | `user_session` | 随机会话摘要、用户逻辑关联、到期时间 | 十级 |
+| 11 | `operation_reminder` | 买卖操作确认提醒，真实前复权价格及策略详情说明快照，不保存参数；无B/S不写空记录 | 千级 |
+
+补充表：`daily_kline_qfq` 保存真实前复权展示行情，主键 `(code, trade_date)`；`daily_kline` 继续专供后复权策略计算。建表及存量补齐见 `backend/sql/qfq_prices.sql`。前复权仅展示，不改变策略事件时间；K线接口同时返回两套日线；事件点位按日期读取所选复权行情，不计算映射系数。
 
 视图：`v_latest_strategy_result`（每只股票 × 每策略的最新结果）。
 
@@ -232,9 +253,11 @@ stock/
 ## 5. 关键数据口径与约定
 
 - **复权口径**：K 线统一存「**后复权 HFQ**」。`tencent_ws.get_daily_kline` 默认 `fq="hfq"`；
+  真实前复权展示取 `daily_kline_qfq`，禁止单因子近似转换；已有展示行情不覆盖，仅补缺失日期。前复权警戒参考线按高点当日已存前复权收盘价的65%（随参数）绘制；策略阈值和触发日期仍使用后复权。
   指数（sh000001 / sz399006 等）无复权概念走 `day`。后复权是累计价，**与实时现价不可
   直接比较**；将来「实时监控接近阈值」需用百分比偏离表达。
 - **历史起点**：`2019-01-01`（`DEFAULT_START`）。
+- **操作提醒**：策略仍用后复权计算，提醒价格只记录真实前复权；原因与详情表共用格式化。以同股同策略全部状态提醒的最大交易日期去重，每次仅新增其后的最新B/S一条；70%周期重置对应清仓S，无信号不写记录，不记录扫描进度或策略参数。确有新提醒时，同事务将同股旧待确认提醒自动忽略，再新增最新待确认；自动忽略不记录人工确认人或确认时间。
 - **代码归一化**：统一小写带前缀，`sh600000` / `sz000001` / `bj430047`；
   入口 `normalize_code()`（`tencent_ws.py`）。
 - **涨跌配色（A 股惯例）**：红涨 `#ef232a` / 绿跌 `#14b143`。
@@ -321,6 +344,7 @@ powershell -ExecutionPolicy Bypass -File stock.ps1 status             # 查看�
 |---|---|
 | 端口 | 后端 8000（Swagger `/docs`）、前端 5173、MySQL 3306 |
 | PID 文件 | `.pids/backend.pid`、`.pids/frontend.pid` |
+| WSL 管理 | `bash stock.sh`；PID 在 `.pids/wsl/`，日志在 `logs/wsl/`；MySQL 只检查，不自动启动 |
 | 日志 | `logs/backend.log`、`backend.err.log`、`frontend.log`、`frontend.err.log` |
 | 定时任务 | 交易日 18:00 增量采集；周六 10:00 同步基础信息 |
 
@@ -371,7 +395,7 @@ npx tsc --noEmit          # 仅类型/语法检查，不产出（tsconfig 已 no
 ### 9.2 其他红线
 
 - 不删 `.workbuddy/`、`.pids/`、`logs/`（运行时与项目数据）。
-- 不污染系统环境：装依赖走本机 `D:\program` 环境，不碰 WorkBuddy 管理版/全局 `pip install -g`。
+- 不污染系统环境：Windows 依赖走本机 `D:\program` 环境，WSL 后端依赖走项目根目录 `.venv`；不碰 WorkBuddy 管理版或系统 Python。
 - SQL 一律参数化（`cursor.execute(sql, params)`），**严禁 f-string 拼接**。
 - 当前项目不使用 Git，禁止执行任何 Git 命令，也不进行 Git 状态、日志、差异或提交相关操作。
 - 修改当前工程目录 `D:\project\stock` 以外的任何文件，必须先获得用户明确确认。

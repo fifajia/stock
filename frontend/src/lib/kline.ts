@@ -1,6 +1,25 @@
 // K 线数据工具：后端日K → klinecharts 数据结构 / 周K·月K 重采样 / 行情数值格式化
 import type { KlineBar } from '@/types/api'
 
+export const UP_COLOR = '#ef232a'
+export const DOWN_COLOR = '#14b143'
+
+export const TRADE_SIGNAL_MARKS: Readonly<Partial<Record<string, { letter: string; label: string }>>> = {
+  warning: { letter: 'S', label: '卖出' },
+  rebuy: { letter: 'B', label: '买入' },
+  cycle_reset: { letter: 'S', label: '清仓' },
+}
+
+export const EXTREME_EVENT_COLORS: Readonly<Partial<Record<string, string>>> = {
+  high: UP_COLOR,
+  low: DOWN_COLOR,
+  initial_low: '#64748b',
+  cycle_start: '#64748b',
+  cycle_reset: DOWN_COLOR,
+  warning: DOWN_COLOR,
+  rebuy: UP_COLOR,
+}
+
 export type PeriodKey = 'daily' | 'weekly' | 'monthly'
 
 export const PERIODS: { key: PeriodKey; label: string }[] = [

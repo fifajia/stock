@@ -1,7 +1,20 @@
 // 后端 REST API 数据类型定义
 
+export interface AuthUser {
+  id: number
+  username: string
+  role: 'reader' | 'operator'
+}
+
+export interface AuthResponse {
+  user: AuthUser
+  csrf_token: string
+}
+
 /** 股票池列表项（GET /api/watchlist） */
 export interface WatchlistItem {
+  /** 是否存在待确认操作提醒 */
+  has_pending_reminder: boolean
   code: string
   group_name: string
   sort_order: number
@@ -10,6 +23,14 @@ export interface WatchlistItem {
   market?: string
   first_kline_date?: string | null
   last_kline_date?: string | null
+  /** 本地最新有效日线收盘价（后复权） */
+  last_close: number | null
+  /** 日期最近的已保存策略高点价格（后复权） */
+  latest_high_price: number | null
+  /** (最近高点 - 最新收盘价) / 最近高点 × 100 */
+  drawdown_percent: number | null
+  display_last_close: number | null
+  display_high_price: number | null
   basic_synced?: number
   /** 采集状态: pending / running / success / failed；无记录=未采集 */
   collect_status?: string | null
@@ -75,7 +96,7 @@ export interface SyncLatestResult {
   items: SyncLatestItem[]
 }
 
-export interface DeleteWatchlistResult { code: string; deleted: boolean }
+export interface DeleteWatchlistResult { codes: string[]; deleted: boolean }
 
 /** 有 K 线数据的股票清单项（GET /api/kline/list） */
 export interface KlineStock {
@@ -108,8 +129,9 @@ export interface KlineDetail {
   last_date: string | null
   total: number
   count: number
-  /** 后复权总因子 K = 最新交易日 hfq收盘÷不复权收盘；前复权视图按 OHLC÷K 近似换算（指数=1） */
-  factor: number
+  /** 行情源真实前复权日线，仅用于展示 */
+  qfq_items: KlineBar[]
+  qfq_error: string | null
   items: KlineBar[]
 }
 
@@ -121,4 +143,88 @@ export interface StrategyItem {
   enabled: boolean
   params: Record<string, { value: number; default: number; min: number | null; max: number | null; description: string }>
   updated_at: string
+}
+
+export interface ExtremeEvent {
+  cycle_no: number
+  is_latest_extreme: number
+  id: number
+  trade_date: string
+  record_type: string
+  price: number
+  close_price: number
+  reason: string
+  display_reason?: string
+  drawdown_percent: number | null
+  rebound_percent: number | null
+  is_cycle_maximum: boolean
+  is_cycle_minimum: boolean
+}
+
+export interface ExtremePeriod {
+  records: ExtremeEvent[]
+  number: number
+  status: 'initial' | 'current' | 'completed'
+  start_date: string
+  end_date: string | null
+  high: ExtremeEvent | null
+  cycle_start?: ExtremeEvent
+  cycle_reset?: ExtremeEvent
+  highs: ExtremeEvent[]
+  lows: ExtremeEvent[]
+  low: ExtremeEvent | null
+  warnings: ExtremeEvent[]
+  rebuys: ExtremeEvent[]
+}
+
+export interface ExtremeResult {
+  code: string
+  calculated_at: string | null
+  first_date: string | null
+  last_date: string | null
+  last_close: number | null
+  completed_count: number
+  periods: ExtremePeriod[]
+  records: ExtremeEvent[]
+}
+
+export type ReminderStatus = 'pending' | 'completed' | 'ignored'
+export type ReminderType = 'warning_sell' | 'rebuy' | 'clear_sell'
+
+export interface OperationReminder {
+  id: number
+  code: string
+  stock_name: string | null
+  strategy_key: string
+  trade_date: string
+  reminder_type: ReminderType
+  price: number
+  reason: string
+  status: ReminderStatus
+  confirmed_by: number | null
+  confirmed_username: string | null
+  confirmed_at: string | null
+  created_at: string
+}
+
+export interface OperationReminderList {
+  items: OperationReminder[]
+  total: number
+  pending_count: number
+  page: number
+  page_size: number
+}
+
+export interface ReminderPendingCount {
+  pending_count: number
+}
+
+export interface ReminderBatchConfirmation {
+  ids: number[]
+  status: Exclude<ReminderStatus, 'pending'>
+}
+
+export interface ReminderBatchConfirmationResult extends ReminderBatchConfirmation {
+  updated: number
+  confirmed_at: string
 }
