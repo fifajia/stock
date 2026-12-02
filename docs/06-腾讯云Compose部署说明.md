@@ -114,6 +114,8 @@ sudo docker compose --env-file deploy/compose.env logs --tail=100 -f
 
 ### 更新代码或配置
 
+后端镜像先读取 `backend/pyproject.toml` 安装运行依赖（含 MySQL RSA 认证支持），再复制 `backend/app` 业务代码。pip 使用阿里云源 `https://mirrors.aliyun.com/pypi/simple/`。仅修改业务代码时复用依赖层；修改依赖配置、基础镜像更新或构建缓存被清理后会重新安装依赖。首次应用此分层调整也需要安装一次。依赖安装在容器镜像内，不安装到服务器系统 Python。
+
 上传新代码，保留服务器密码文件和数据库卷，再执行：
 
 ```bash
