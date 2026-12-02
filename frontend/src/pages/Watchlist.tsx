@@ -241,7 +241,7 @@ export default function Watchlist() {
                           </td>
                           <td className={`${tdCls} whitespace-nowrap tabular-nums`} title="回撤按后复权计算；后附价格为对应交易日的真实前复权收盘价">
                             {w.drawdown_percent != null && w.last_close != null && w.latest_high_price != null ? (
-                              <span className={`relative inline-flex h-8 w-[200px] items-center overflow-hidden rounded-md ${atHigh ? 'bg-red-50 text-red-700' : 'bg-slate-100 text-green-950'}`}>
+                              <span className={`relative inline-flex h-8 w-[200px] items-center overflow-hidden rounded-md ${atHigh ? 'bg-red-200 text-red-800' : 'bg-slate-100 text-green-950'}`}>
                                 {!atHigh && (
                                   <>
                                     <span aria-hidden="true" className={`absolute inset-y-0 left-0 ${drawdownColor}`} style={{ width: `${drawdownWidth}%` }} />
@@ -344,6 +344,8 @@ function AddDialog({
   const [startDate, setStartDate] = useState(HISTORY_START)
   const [endDate, setEndDate] = useState(todayStr())
   const [adding, setAdding] = useState(false)
+  const [calculating, setCalculating] = useState(false)
+  const [strategyError, setStrategyError] = useState('')
   const [done, setDone] = useState<WatchlistAddResult | null>(null)
 
   function reset() {
@@ -352,9 +354,11 @@ function AddDialog({
     setCandidates([])
     setSelected(null)
     setDone(null)
+    setStrategyError('')
   }
 
   async function doSearch() {
+    if (adding || searching) return
     const code = input.trim()
     if (!/^\d{6}$/.test(code)) {
       setSearchErr('请输入 6 位数字股票/指数代码')
@@ -377,17 +381,28 @@ function AddDialog({
   }
 
   async function doAdd() {
-    if (!selected) return
+    if (!selected || adding) return
     setAdding(true)
     setDone(null)
+    setStrategyError('')
     try {
       const r = await http.post<WatchlistAddResult>('/watchlist', {
         code: selected.code,
         start_date: startDate,
         end_date: endDate,
       })
+      if (r.status === 'success') {
+        setCalculating(true)
+        try {
+          await http.post(`/strategies/extreme_value/calculate/${r.code}`)
+          void useAppStore.getState().refreshReminderCount()
+        } catch (e) {
+          setStrategyError((e as Error).message)
+        } finally {
+          setCalculating(false)
+        }
+      }
       setDone(r)
-      onChanged()
     } catch (e) {
       setDone({
         code: selected.code,
@@ -397,6 +412,7 @@ function AddDialog({
       })
     } finally {
       setAdding(false)
+      onChanged()
     }
   }
 
@@ -411,7 +427,7 @@ function AddDialog({
   return (
     <Modal open={open} title="新增股票" onClose={close} width={560}>
       {done ? (
-        <DonePane r={done} onAgain={reset} onClose={close} />
+        <DonePane r={done} strategyError={strategyError} onAgain={reset} onClose={close} />
       ) : (
         <div className="space-y-4">
           {/* ① 输入并查询 */}
@@ -422,12 +438,13 @@ function AddDialog({
             <div className="flex gap-2">
               <input
                 value={input}
+                disabled={adding}
                 onChange={(e) => setInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
                 onKeyDown={(e) => e.key === 'Enter' && void doSearch()}
                 placeholder="例如 600519 / 601318 / 000001"
                 className="flex-1 rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
               />
-              <Button loading={searching} onClick={() => void doSearch()}>
+              <Button loading={searching} disabled={adding} onClick={() => void doSearch()}>
                 <Search className="h-4 w-4" /> 查询
               </Button>
             </div>
@@ -453,6 +470,7 @@ function AddDialog({
                     <button
                       key={c.code}
                       type="button"
+                      disabled={adding}
                       onClick={() => setSelected(c)}
                       className={`flex w-full items-center gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors ${
                         active
@@ -487,6 +505,7 @@ function AddDialog({
                 <input
                   type="date"
                   value={startDate}
+                  disabled={adding}
                   onChange={(e) => setStartDate(e.target.value)}
                   className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm outline-none focus:border-indigo-500"
                 />
@@ -494,16 +513,17 @@ function AddDialog({
                 <input
                   type="date"
                   value={endDate}
+                  disabled={adding}
                   onChange={(e) => setEndDate(e.target.value)}
                   className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm outline-none focus:border-indigo-500"
                 />
               </div>
               <p className="mt-2 text-xs leading-relaxed text-slate-400">
-                确认后将先把「{selected.name}」加入股票管理，再同步该区间历史 K 线（断点续传、幂等写入）。
+                确认后将先把「{selected.name}」加入股票管理，同步该区间历史 K 线，再自动计算极值策略。
               </p>
               <div className="mt-3 flex justify-end">
                 <Button loading={adding} disabled={disabledAdd} onClick={() => void doAdd()}>
-                  确认添加并同步
+                  {adding ? calculating ? 'K 线同步完成，正在计算策略…' : '正在添加并同步 K 线…' : '确认添加并更新数据'}
                 </Button>
               </div>
             </div>
@@ -517,14 +537,16 @@ function AddDialog({
 /** 添加完成的结果面板 */
 function DonePane({
   r,
+  strategyError,
   onAgain,
   onClose,
 }: {
   r: WatchlistAddResult
+  strategyError: string
   onAgain: () => void
   onClose: () => void
 }) {
-  const ok = r.status === 'success'
+  const ok = r.status === 'success' && !strategyError
   return (
     <div className="py-2 text-center">
       <div
@@ -538,10 +560,15 @@ function DonePane({
         {r.name || r.code} 已加入股票管理{r.already ? '（原本已存在）' : ''}
       </div>
       <p className="mt-1 text-xs text-slate-500">
-        {ok
+        {r.status === 'success'
           ? `历史数据同步完成：${r.rows} 根 K 线（${r.first_kline_date} ~ ${r.last_kline_date}）`
           : `历史数据同步失败：${r.error ?? '未知错误'}（股票保留在池内，可稍后重试）`}
       </p>
+      {r.status === 'success' ? (
+        <p role={strategyError ? 'alert' : undefined} className={`mt-2 text-xs ${strategyError ? 'text-rose-600' : 'text-emerald-600'}`}>
+          {strategyError ? `极值策略计算失败：${strategyError}（K 线已保留，可通过“更新数据”重试）` : '极值策略计算完成'}
+        </p>
+      ) : <p className="mt-2 text-xs text-slate-400">极值策略计算已跳过</p>}
       <div className="mt-5 flex justify-center gap-2">
         <Button variant="outline" onClick={onAgain}>
           继续新增

@@ -10,7 +10,8 @@ const extremeLabels: Record<string, string> = {
   cycle_reset_drop_percent: '周期重置跌幅（%）',
   interval_percent: '阶段高低点识别阈值（%）',
   warning_drop_percent: '下跌预警幅度（%）',
-  rebuy_rise_percent: '再买入涨幅（%）',
+  rebuy_rise_percent: '沪深主板再买入涨幅（%）',
+  rebuy_rise_percent_growth: '创业板、科创板再买入涨幅（%）',
 }
 
 function formatConfig(item: StrategyItem) {
@@ -149,7 +150,7 @@ export default function Strategies() {
                       </label>
                     )
                   })}
-                  <p className="text-xs text-slate-400">初始低点上涨2.2倍开启外层周期，收盘从周期高点下跌70%重置。阶段高低点识别阈值默认25%，只识别周期内波动，不划分新的周期。下跌预警默认35%，再买入单日涨幅默认4.5%，分别独立配置。全部使用收盘价；保存后请到股票分析页点击“手工计算”，已有结果不会自动更新。</p>
+                  <p className="text-xs text-slate-400">初始低点上涨2.2倍开启外层周期，收盘从周期高点下跌70%重置。阶段高低点识别阈值默认25%，只识别周期内波动，不划分新的周期。下跌预警默认35%；再买入单日涨幅按板块独立配置，沪深主板默认4.5%，创业板、科创板默认9%，计算时按股票代码选择，其他标的沿用主板阈值。涨幅须严格超过对应阈值。全部使用收盘价；保存后请到股票分析页点击“手工计算”，已有结果不会自动更新。</p>
                   <details className="rounded-lg border border-slate-200 p-3">
                     <summary className="cursor-pointer text-xs font-medium text-slate-500">查看参数模板</summary>
                     <pre className="mt-2 overflow-x-auto rounded bg-slate-950 p-3 font-mono text-xs leading-5 text-slate-100">{JSON.stringify({

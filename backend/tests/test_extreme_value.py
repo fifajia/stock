@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 
 from app.api.strategy import get_extreme_results
-from app.strategy.strategies.extreme_value import ExtremeValueStrategy, parse_config, summarize_records
+from app.strategy.strategies.extreme_value import ExtremeValueStrategy, build_display_periods, parse_config, summarize_records
 
 
 def history(prices):
@@ -22,6 +22,36 @@ def summary(records):
 
 
 class ExtremeValueTests(unittest.TestCase):
+    def test_rebuy_threshold_depends_on_stock_board(self):
+        strategy = ExtremeValueStrategy()
+        for code in ("sh600000", "sh601001", "sh603236", "sh605001", "sz000001", "sz001001", "sz002001", "sz003001",
+                     "sz300001", "sz301001", "sh688001", "sh689009", "sz399006", "bj430047"):
+            expected = [70] if code.startswith(("sz30", "sh68")) else [63]
+            for for_storage in (False, True):
+                with self.subTest(code=code, for_storage=for_storage):
+                    result = strategy.analyze(history([40, 100, 65, 60, 63, 70]), {"code": code}, for_storage=for_storage)
+                    self.assertEqual([event["price"] for event in result["records"] if event["record_type"] == "rebuy"], expected)
+
+    def test_board_rebuy_thresholds_are_independent_and_strict(self):
+        strategy = ExtremeValueStrategy()
+        for config, thresholds in (({}, (4.5, 9)),
+                                   ({"rebuy_rise_percent": 6, "rebuy_rise_percent_growth": 12}, (6, 12))):
+            for code, threshold in zip(("sh600000", "sz300001", "sz301001", "sh688001", "sh689009"),
+                                       (thresholds[0], *([thresholds[1]] * 4))):
+                boundary = 50 + threshold / 2
+                for close, expected in ((boundary - 0.0001, False), (boundary, False), (boundary + 0.0001, True)):
+                    with self.subTest(code=code, threshold=threshold, close=close):
+                        result = strategy.analyze(history([40, 100, 65, 50, close]), {"code": code}, config)
+                        self.assertEqual(any(event["record_type"] == "rebuy" for event in result["records"]), expected)
+
+    def test_board_rebuy_config_defaults_and_validation(self):
+        self.assertEqual(parse_config({})["rebuy_rise_percent"], 4.5)
+        self.assertEqual(parse_config({})["rebuy_rise_percent_growth"], 9)
+        for key in ("rebuy_rise_percent", "rebuy_rise_percent_growth"):
+            for value in (0, -1, True, None, "9", float("nan"), float("inf")):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    parse_config({key: value})
+
     def test_major_highs_confirm_at_boundary_and_keep_first_equal(self):
         events = analyze([100, 100, 75, 110, 120, 90])
         highs = [e for e in events if e["record_type"] == "high"]
@@ -64,6 +94,57 @@ class ExtremeValueTests(unittest.TestCase):
         self.assertTrue(period["lows"][0]["is_cycle_minimum"])
         self.assertFalse(any(e["record_type"] == "minimum" for e in events))
         self.assertEqual(period["low"]["price"], 70)
+
+    def test_no_low_without_required_drawdown(self):
+        for prices in ([100], [100, 100, 100], [100, 110, 120], [100, 99],
+                       [100, 75.01, 80], [100, 95, 120], [100, 75, 130]):
+            with self.subTest(prices=prices):
+                events = analyze(prices)
+                high_days = {event["trade_date"] for event in events if event["record_type"] == "high"}
+                lows = [event for event in events if event["record_type"] == "low"]
+                self.assertTrue(all(event["trade_date"] not in high_days for event in lows))
+                if prices == [100, 75, 130]:
+                    self.assertEqual([event["price"] for event in lows], [75])
+                else:
+                    self.assertEqual(lows, [])
+                    self.assertIsNone(summary(events)["periods"][0]["low"])
+
+    def test_low_requires_drawdown_before_rebound_confirmation(self):
+        events = analyze([100, 95, 119, 89.25, 111.5625])
+        lows = [event for event in events if event["record_type"] == "low"]
+        self.assertEqual([event["price"] for event in lows], [89.25])
+        self.assertIn("后续收盘反弹达到25%确认", lows[0]["reason"])
+
+    def test_low_threshold_uses_config_and_includes_boundary(self):
+        for threshold, floor in ((25, 75), (40, 60)):
+            for price, expected in ((floor, [floor]), (floor + 0.01, [])):
+                with self.subTest(threshold=threshold, price=price):
+                    events = analyze([100, price], {"interval_percent": threshold})
+                    self.assertEqual([event["price"] for event in events if event["record_type"] == "low"], expected)
+
+    def test_next_low_requires_new_drawdown_and_can_be_higher(self):
+        events = analyze([100, 70, 99, 74.26, 93, 74.25, 92.8125])
+        lows = [event for event in events if event["record_type"] == "low"]
+        self.assertEqual([(event["trade_date"], event["price"]) for event in lows],
+                         [("2020-01-02", 70), ("2020-01-06", 74.25)])
+
+    def test_latest_high_has_no_low_in_storage_or_display(self):
+        data = pd.DataFrame({"trade_date": ["2024-02-02", "2026-10-21", "2026-10-30",
+                                           "2026-11-30", "2026-12-01"],
+                             "close": [22.34, 83.72, 60.30, 94.22, 94.50]})
+        strategy = ExtremeValueStrategy()
+        saved = strategy.analyze(data, {"code": "sh603236"}, {"initial_high_multiple": 2}, for_storage=True)
+        for event_id, event in enumerate(saved["records"], 1):
+            event["id"] = event_id
+        closes = data.to_dict("records")
+        result = summarize_records(saved["records"], "2024-02-02", "2026-12-01", closes)
+        display = build_display_periods(result, closes, {"initial_high_multiple": 2})
+        for records, last_high_day in ((saved["records"], "2026-11-30"),
+                                       (display[0]["records"], "2026-12-01")):
+            with self.subTest(last_high_day=last_high_day):
+                self.assertEqual([event["trade_date"] for event in records if event["record_type"] == "high"][-1], last_high_day)
+                self.assertEqual([(event["trade_date"], event["price"]) for event in records if event["record_type"] == "low"],
+                                 [("2026-10-30", 60.30)])
 
     def test_ohlc_wicks_do_not_affect_close_calculation(self):
         data = history([100, 75, 110, 82.5])
@@ -183,12 +264,11 @@ class ExtremeValueTests(unittest.TestCase):
         self.assertEqual(first_cycle["cycle_start"]["reason"], "初始点 40 点上涨至 2.2倍")
         self.assertFalse(any(e["record_type"]=="warning" and e["trade_date"]=="2020-01-06" for e in events))
 
-    def test_low_before_first_high_uses_cycle_start(self):
+    def test_no_low_before_first_high(self):
         events = ExtremeValueStrategy().analyze(history([40, 90, 72, 120, 89]), {"code": "x"})["records"]
         period = summary(events)["periods"][0]
-        early_low = next(low for low in period["lows"] if low["trade_date"] == "2020-01-03")
-        self.assertAlmostEqual(early_low["drawdown_percent"], 20)
-        self.assertEqual(early_low["reason"], "跌幅 20.00%（90.00-2020-01-02）")
+        self.assertEqual([low["trade_date"] for low in period["lows"]], ["2020-01-05"])
+        self.assertEqual(period["highs"][0]["reason"], "—")
 
     def test_no_trading_before_initial_multiple(self):
         events=ExtremeValueStrategy().analyze(history([100,60,80,50]),{})["records"]
@@ -237,7 +317,7 @@ class ExtremeValueTests(unittest.TestCase):
         self.assertEqual(previous["end_date"],"2020-01-05")
         self.assertEqual(current["start_date"],"2020-01-05")
         self.assertEqual(previous["low"]["price"],70)
-        self.assertEqual(current["low"]["price"],30)
+        self.assertEqual(current["low"]["price"],45)
 
     def test_persistence_rolls_back_and_saves_metadata(self):
         for fail in (False, True):

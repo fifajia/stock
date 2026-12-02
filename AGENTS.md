@@ -36,7 +36,7 @@
 
 | 概念 | 含义 |
 |---|---|
-| 采集 / 断点续传 | 拉日线写库；`collect_progress` 记进度，中断后从断点继续 |
+| 采集 / 断点续传 | 拉日线写库；`stock_info` 记采集进度，中断后从断点继续 |
 | 重同步 | 指定日期区间先删后写（对齐行情源最新），区间外保留 |
 | 同步到最新 | 逐股以各自 `last_kline_date` 为起点增量拉到今天 |
 | 后复权 HFQ | K 线存储口径（累计分红送转的复权价） |
@@ -63,7 +63,7 @@
 | 图表 | KLineChart 9 | K 线 + MA + VOL/MACD/KDJ/RSI |
 | 状态 | Zustand（`stores/appStore.ts` 切页） | 不用 react-router |
 | 请求 | fetch 封装（`api/client.ts`） | 不用 TanStack Query |
-| DB | MySQL 8.x | 本机 8.4.9，`127.0.0.1:3306` / `stock` / `root` 空密码，服务 `MySQL84` |
+| DB | MySQL 8.x | 本机 8.4.9，`127.0.0.1:3306` / `stock_info` / `root` 空密码，服务 `MySQL84` |
 | Python | Windows：`D:\program\python\python.exe`；WSL：项目根目录 `.venv`（>=3.11） | 不用 WorkBuddy 管理版 |
 | Node | 本机 `D:\program\node`（v22.22.2） | 同上 |
 | 依赖管理 | Windows 装到 `D:\program`；WSL 后端装到项目 `.venv`，前端装到 `frontend/node_modules` | 不污染系统，见 §9.2 红线 |
@@ -132,7 +132,7 @@ stock/
 | 文件 | 含义 |
 |---|---|
 | `backend/app/main.py` | 应用入口，挂载 router + 启停调度器 |
-| `backend/app/backfill_qfq.py` | 管理员先执行 `backend/sql/qfq_prices.sql` 建表，再补齐历史：后端目录运行 `.venv` Python 的 `-m app.backfill_qfq`，不改策略结果 |
+| `backend/app/backfill_qfq.py` | 补齐 stock_daily_kline.qfq_*：后端目录运行 `.venv` Python 的 `-m app.backfill_qfq`，不改策略结果；旧双行情表数据库先执行 backend/sql/merge_stock_and_kline.sql，只有尚未添加前复权字段的旧单表库才用 qfq_prices.sql |
 | `backend/app/core/config.py` | 全局配置（`STOCK_*` 环境变量） |
 | `backend/app/core/auth.py` | 密码哈希、会话认证、只读/可操作权限与 CSRF 校验 |
 | `backend/app/api/auth.py` | 登录、当前用户、退出接口 |
@@ -146,20 +146,20 @@ stock/
 | `backend/app/collector/service.py` | 采集服务 `CollectorService`（断点续传/幂等落库/重同步） |
 | `backend/app/strategy/strategies/base.py` | 策略抽象 `Strategy` + `StrategyResult` |
 | `backend/app/tasks/scheduler.py` | APScheduler 定时任务 + 跨进程单例锁 |
-| `backend/sql/schema.sql` | 完整建表脚本（含认证表，幂等可重跑）；已有库新增认证使用 `backend/sql/auth.sql` |
+| `backend/sql/schema.sql` | 最新七表全新初始化与极值策略配置；不迁移、不清空已有库。服务器明确清空重部署使用 deploy/deploy.sh IP --reset-database，删除专用 stock_mysql_data 卷后自动初始化 |
 | `frontend/src/api/client.ts` | 统一 fetch 封装 |
 | `frontend/src/stores/appStore.ts` | Zustand 全局状态（切页 / 当前标的 / 周期） |
 | `frontend/src/lib/kline.ts` | K 线数据转换、周/月 K 重采样、格式化 |
 | `frontend/src/types/api.ts` | 后端接口类型定义 |
 | `stock.ps1` / `stock.bat` | 服务管理脚本（详见 `docs/04`） |
-| `docker-compose.yml`、`deploy/compose.env.example`、`deploy/nginx.conf`、前后端 `Dockerfile` | 服务器 Compose 发布：Nginx 静态页面及同源 API、后端、MySQL；固定项目名 stock，数据卷 stock_mysql_data，仅发布宿主机 HTTP 8899（容器内 80），支持 IP 加端口访问。初始化、数据库账号、平台账号和完整建表 SQL 见 `docs/06-腾讯云Compose部署说明.md`；本机保持原有裸启方式 |
+| `docker-compose.yml`、`deploy/compose.env.example`、`deploy/nginx.conf`、前后端 `Dockerfile` | 服务器 Compose 发布：Nginx 静态页面及同源 API、后端、MySQL；固定项目名 stock，数据卷 stock_mysql_data，仅发布宿主机 HTTP 8899（容器内 80），支持 IP 加端口访问。首次初始化、日常启停、部署目录与数据注意事项见 `docs/06-腾讯云Compose部署说明.md`；本机保持原有裸启方式 |
 | `stock.sh` | WSL 服务管理：菜单与 start/stop/restart/status；`users` 转发账号维护命令，共用后端的 Python 和数据库连接配置；后端和 Lagun 共用 `STOCK_PYTHON`（默认 `.venv/bin/python`）；MySQL 默认连接 Windows 主机的 WSL 网关地址 |
 
 ### 3.5 模块实现状态
 
 - **已实现**：采集、K 线查询、股票管理、基础信息同步、数据源适配器；
   前端 Watchlist / Analysis / Strategies / OperationReminders 页面；账号登录、退出、数据库会话与 reader/operator 权限；买卖操作提醒及完成/忽略确认。
-- **部分实现**：`strategy` 已提供参数配置、极值独立事件事务保存、单股手工计算/查询 API；股票分析页提供周期倒序表格、事件明细与 K 线区间/高低点/警戒标记。当前仅注册极值策略；定期股票池跑批和其他策略实现仍待接入。
+- **部分实现**：`strategy_config` 已提供参数配置、极值独立事件事务保存、单股手工计算/查询 API；股票分析页提供周期倒序表格、事件明细与 K 线区间/高低点/警戒标记。当前仅注册极值策略；定期股票池跑批和其他策略实现仍待接入。
 - **暂不包含**：行情概览、实时监控、数据采集、操作日志模块已移除，后续按需求重新添加。
 
 ### 3.6 功能/需求 → 文件快速定位（动手前先查这张表，不必全项目搜索）
@@ -171,7 +171,7 @@ stock/
 | 新增/修改 REST 接口 | `backend/app/api/<功能>.py` → `backend/app/main.py` 注册 router |
 | 登录、角色、账号维护 | `backend/app/api/auth.py`、`backend/app/core/auth.py`、`backend/app/manage_users.py`；前端 `pages/Login.tsx`、`stores/authStore.ts` |
 | 新增数据源 | `backend/app/collector/datasources/<新源>.py`（继承 DataSource）→ `core/config.py` 切 datasource |
-| 新增策略 | `backend/app/strategy/strategies/<策略>.py`（继承 Strategy）+ `backend/app/strategy/registry.py` 注册配置元数据 → `sql/schema.sql` 的 `strategy` 表插记录 |
+| 新增策略 | `backend/app/strategy/strategies/<策略>.py`（继承 Strategy）+ `backend/app/strategy/registry.py` 注册配置元数据 → `sql/schema.sql` 的 `strategy_config` 表插记录 |
 | 改采集/落库/断点续传 | `backend/app/collector/service.py` |
 | 改数据源字段解析 | `backend/app/collector/datasources/tencent_ws.py` |
 | 改定时任务 | `backend/app/tasks/scheduler.py` |
@@ -189,11 +189,13 @@ stock/
 | 改服务启动/端口/日志 | `stock.ps1` / `stock.bat` |
 | 改服务器发布配置 | `docker-compose.yml`、`deploy/`、前后端 `Dockerfile`；同步 `docs/06-腾讯云Compose部署说明.md`，不改本机裸启配置 |
 | 一键部署及初始化校验 | `deploy/deploy.sh`、`deploy/bootstrap.py`；服务器目录 `/home/project/stock`，动态定位项目；生成独立数据库密码，空账号库创建 admin，已有账号保留；详细步骤与启停命令见 `docs/06` |
-| 改初始化建表 SQL | `backend/sql/schema.sql`；同步 `docs/06-腾讯云Compose部署说明.md` 第 10 节的完整 SQL，避免部署文档与脚本不一致 |
+| 改初始化建表 SQL | `backend/sql/schema.sql`；部署文档 `docs/06` 链接到该脚本，不重复粘贴完整 SQL；涉及表结构时同步数据库设计文档 |
 
-策略参数模板位于 `backend/app/strategy/strategies/extreme_value.json`。全部使用收盘价；周期仅由初始低点上涨2.2倍开始、累计高收盘回撤70%重置，cycle_no只在重置时递增。25%只识别周期内阶段高低点，不新增周期或子区间。highs/lows返回阶段极值，high/low引用本周期最高最低，统一high/low类型去重。明细回撤使用最近在先的阶段高点或周期起始点，涨幅使用两个阶段高点之间的最低阶段低点，不增加确认日与基准字段。警戒35%、再买入4.5%。单股入口components/kline/ExtremeResults.tsx、图层KLineChart.tsx，规则见docs/05。
+策略参数模板位于 `backend/app/strategy/strategies/extreme_value.json`。全部使用收盘价；周期仅由初始低点上涨2.2倍开始、累计高收盘回撤70%重置，cycle_no只在重置时递增。25%只识别周期内阶段高低点，不新增周期或子区间。低点必须先从阶段高点或确认后的反弹高点回撤达到25%才进入识别，反弹25%确认阶段低点；区域最低值同样须相对阶段高点回撤达标，但不要求反弹确认。首个阶段高点之前不单独生成low，高点当天和回撤不足阈值不补造low；无合格低点时low为空，initial_low仍保留。highs/lows返回阶段极值，high/low引用本周期最高最低，统一high/low类型去重。明细回撤使用最近在先的阶段高点，涨幅使用两个阶段高点之间的最低阶段低点，不增加确认日与基准字段。警戒35%；再买入按代码分板块，沪深主板 rebuy_rise_percent 默认4.5%，创业板（sz300/sz301）及科创板（sh688/sh689）rebuy_rise_percent_growth 默认9%，两个阈值独立配置，其他标的沿用前者。单股入口components/kline/ExtremeResults.tsx、图层KLineChart.tsx，规则见docs/05。
 
 **B. 页面 ↔ 接口 ↔ 后端文件（改前端先看它调的谁）**
+
+股票管理新增确认后，`pages/Watchlist.tsx`先调用POST /api/watchlist同步所选区间K线，成功后自动调用极值策略计算接口；同步失败跳过计算，计算失败保留行情并显示错误。完成后刷新列表，计算成功后刷新提醒数量。
 
 策略中心 `pages/Strategies.tsx` → `GET /api/strategies`、`PUT /api/strategies/{strategy_key}` → `api/strategy.py`；保存 params 实际值，返回带默认值、边界和说明的模板。
 
@@ -219,41 +221,46 @@ stock/
 
 ## 4. 数据库结构（速查）
 
+表名统一“小写分类前缀 + 用途”：stock_ 股票、strategy_ 策略、user_ 用户、reminder_ 提醒。数据库名仍为 stock；已有合表七表库执行 backend/sql/rename_category_tables.sql，历史合表迁移先执行。API 路径和 Python 模块名不随表名调整。
+
+当前服务器发布选择不保留历史数据：使用 `bash deploy/deploy.sh IP --reset-database` 清空专用数据库卷后按最新 schema.sql 重建，不执行历史迁移脚本。仅此显式选项清空数据库；普通部署仍保留数据与账号。本机裸启数据库不由此部署脚本处理。
+
 > **详细表结构、字段、索引、查询模式、SQL 编写约定、维护策略 → 详见 `docs/03-数据库表结构设计.md`**。
 > 本节只列**必看速查 + 改造时易踩坑的差异**。
 
 | # | 表 | 用途 | 量级 |
 |---|---|---|---|
-| 1 | `stock` | 股票基础信息（PK `code`） | 千级 |
-| 2 | `trade_calendar` | 交易日历 | 万级 |
-| 3 | `daily_kline` | 日线行情（**核心大表**，PK `(code, trade_date)`） | 百万级 |
-| 4 | `watchlist` | 关注股票池（`code` UNIQUE） | 百级 |
-| 5 | `collect_progress` | 采集进度（断点续传，PK `code`） | 千级 |
-| 6 | `strategy` | 策略运行时配置（PK `strategy_key`） | 十级 |
-| 7 | `strategy_result` | 策略结果 + 阈值（两阶段监控枢纽） | 十万级 |
-| 8 | `extreme_record` | 极值事件，cycle_no 周期编号、is_latest_extreme 最终高低点标记，原有字段保持不变；旧表用 backend/sql/extreme_record_intervals.sql 后重算 | 千级至十万级 |
-| 9 | `app_user` | 登录账号、密码哈希、角色（reader/operator）、启用状态及失败冷却 | 个位至十级 |
-| 10 | `user_session` | 随机会话摘要、用户逻辑关联、到期时间 | 十级 |
-| 11 | `operation_reminder` | 买卖操作确认提醒，真实前复权价格及策略详情说明快照，不保存参数；无B/S不写空记录 | 千级 |
+| 1 | `stock_info` | 股票基础信息、关注属性和采集进度（PK `code`），所有添加股票均为关注股票 | 千级 |
+| 2 | `stock_daily_kline` | 后复权 OHLC 与真实前复权 qfq_* 共存（PK `(code, trade_date)`），成交量和来源共用 | 百万级 |
+| 3 | `strategy_config` | 策略运行时配置（PK `strategy_key`） | 十级 |
+| 4 | `strategy_extreme_record` | 极值事件，cycle_no 周期编号、is_latest_extreme 最终高低点标记；旧算法表用 backend/sql/extreme_record_intervals.sql 后重算 | 千级至十万级 |
+| 5 | `user_account` | 登录账号、密码哈希、角色（reader/operator）、启用状态及失败冷却 | 个位至十级 |
+| 6 | `user_session` | 随机会话摘要、用户逻辑关联、到期时间 | 十级 |
+| 7 | `reminder_operation` | 买卖操作确认提醒，真实前复权价格及策略详情说明快照，不保存参数；无B/S不写空记录 | 千级 |
 
-补充表：`daily_kline_qfq` 保存真实前复权展示行情，主键 `(code, trade_date)`；`daily_kline` 继续专供后复权策略计算。建表及存量补齐见 `backend/sql/qfq_prices.sql`。前复权仅展示，不改变策略事件时间；K线接口同时返回两套日线；事件点位按日期读取所选复权行情，不计算映射系数。
+已合并：`watchlist`、`collect_progress` 并入 `stock_info`；`daily_kline_qfq` 并入 `stock_daily_kline.qfq_*`。已删除 `trade_calendar` 和 `stock_info.adj_factor`。已有双表库执行一次 `backend/sql/merge_stock_and_kline.sql`，先备份并检查数据范围，不重跑完整 schema 替代迁移。采集状态使用 `stock_info.collect_status`，与股票 `status` 分开；采集时间独立存 `collect_updated_at`。HTTP 路径仍保留 `/api/watchlist`。
+前复权仅展示，不改变策略事件时间；K线接口同时返回两套日线；事件点位按日期读取所选复权行情，不计算映射系数。区间重同步保留同日旧 qfq_*；返回缺少区间内已有交易日期时，向两端分别扩大7、15、30个自然日，额外重试最多3次，仅写原请求区间。覆盖完整才删除重写，3次后仍缺失则报错回滚，原数据保留。
 
-视图：`v_latest_strategy_result`（每只股票 × 每策略的最新结果）。
+策略结果使用各策略独立详情表，字段按算法定制；`strategy_extreme_record` 仅用于极值策略。通用 `strategy_result` 和 `v_latest_strategy_result` 已取消，已有库使用 `backend/sql/drop_strategy_result.sql` 删除。
 
-**改造时常踩的差异**：`daily_kline` 表结构含 `pre_close` / `amount` / `amplitude` /
+**改造时常踩的差异**：`stock_daily_kline` 表结构含 `pre_close` / `amount` / `amplitude` /
 `pct_chg` / `chg_amount` / `turnover_rate` / `adj_factor` 字段，但**当前采集只落 8 列**
 （`code, trade_date, open, high, low, close, volume, source`，腾讯接口不提供成交额等），
 其余字段为默认值/null，**改造时勿假设它们有值**。
 
 **关键约定**：全部用逻辑外键（不建 FOREIGN KEY），金额用 `DECIMAL`、成交量 `BIGINT`，
-日线用 `INSERT ... ON DUPLICATE KEY UPDATE` 幂等 upsert（详见 `docs/03` §7）。
+日线用 `INSERT ... ON DUPLICATE KEY UPDATE` 幂等 upsert（详见 `docs/03` §11）。
 
 ---
 
 ## 5. 关键数据口径与约定
 
+- **采集截止日**：前后复权请求的数据源截止日加1天仅作边界补偿；日期完整性校验、15:30当天判断、返回数据、入库及采集进度均以原截止日为准，不要求也不写入额外一天。扩大区间重试同样在请求末端加1，返回后截回原业务区间。
+
+- **当天行情校验**：使用北京时间 UTC+8，15:30 前不要求当天日线，前复权完整性核对跳过当天；历史日期正常校验。15:30 起当天缺失时按数据源行情日期和成交量确认是否有当日成交，休市/停牌不强求；确有成交缺日线时扩大区间额外重试最多3次后才报错。无法确认行情日期时明确提示，不当作休市。
+
 - **复权口径**：K 线统一存「**后复权 HFQ**」。`tencent_ws.get_daily_kline` 默认 `fq="hfq"`；
-  真实前复权展示取 `daily_kline_qfq`，禁止单因子近似转换；已有展示行情不覆盖，仅补缺失日期。前复权警戒参考线按高点当日已存前复权收盘价的65%（随参数）绘制；策略阈值和触发日期仍使用后复权。
+  真实前复权展示取 `stock_daily_kline.qfq_*`，禁止单因子近似转换；日常同步核对最近 5 个已保存交易日，发现价格变化或历史缺口时整段刷新。策略查询的 `display_periods` 按最新前复权重算原周期内的展示高低点和说明，警戒线按前复权高点的 65%（随参数）绘制；策略阈值和触发日期仍使用后复权。
   指数（sh000001 / sz399006 等）无复权概念走 `day`。后复权是累计价，**与实时现价不可
   直接比较**；将来「实时监控接近阈值」需用百分比偏离表达。
 - **历史起点**：`2019-01-01`（`DEFAULT_START`）。
@@ -438,7 +445,7 @@ cd backend && D:\program\python\python.exe -m tests.test_tencent_ws_e2e sh600000
 | 新增/删除前端 `frontend/src/` 下的目录 | `agent.md` §3.3（前端目录职责）+ §3.4 |
 | 新增 REST 接口（路径或语义变化） | `agent.md` §3.6 B 表（页面↔接口↔后端）+ `frontend/src/types/api.ts` |
 | 新增/删除/重命名数据源 | `agent.md` §2 技术栈（数据源行）+ `docs/01-技术选型与整体架构设计.md` |
-| 新增/删除/重命名策略 | `agent.md` §2 技术栈（策略行）+ `agent.md` §3.6 A 表（需求→文件）+ `backend/sql/schema.sql` 的 `strategy` 表 |
+| 新增/删除/重命名策略 | `agent.md` §2 技术栈（策略行）+ `agent.md` §3.6 A 表（需求→文件）+ `backend/sql/schema.sql` 的 `strategy_config` 表 |
 | 改数据库表结构（增表/改字段/改主键/改视图） | `backend/sql/schema.sql` → 同步更新 `agent.md` §4（速查）+ `docs/03-数据库表结构设计.md`（详细字段） |
 | 复权口径、历史起点、代码归一化、市场归属等核心约定变化 | `agent.md` §5（数据口径）+ `docs/01`（如有架构影响） |
 | 涨跌配色重定义 | `agent.md` §5（数据口径）+ `frontend/src/index.css` 中的 `text-rise`/`text-fall` |

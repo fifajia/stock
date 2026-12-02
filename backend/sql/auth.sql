@@ -1,6 +1,6 @@
 USE `stock`;
 
-CREATE TABLE IF NOT EXISTS `app_user` (
+CREATE TABLE IF NOT EXISTS `user_account` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `username` VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   `password_hash` VARCHAR(256) NOT NULL,

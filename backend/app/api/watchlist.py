@@ -106,14 +106,10 @@ def delete_watchlist(req: DeleteWatchlistRequest) -> dict:
     try:
         with conn.cursor() as cur:
             for sql in (
-                "DELETE FROM operation_reminder WHERE code=%s",
-                "DELETE FROM extreme_record WHERE code=%s",
-                "DELETE FROM strategy_result WHERE code=%s",
-                "DELETE FROM daily_kline_qfq WHERE code=%s",
-                "DELETE FROM daily_kline WHERE code=%s",
-                "DELETE FROM collect_progress WHERE code=%s",
-                "DELETE FROM watchlist WHERE code=%s",
-                "DELETE FROM stock WHERE code=%s",
+                "DELETE FROM reminder_operation WHERE code=%s",
+                "DELETE FROM strategy_extreme_record WHERE code=%s",
+                "DELETE FROM stock_daily_kline WHERE code=%s",
+                "DELETE FROM stock_info WHERE code=%s",
             ):
                 for code in codes:
                     cur.execute(sql, (code,))
@@ -130,40 +126,35 @@ def delete_watchlist(req: DeleteWatchlistRequest) -> dict:
 def list_watchlist() -> list[dict]:
     """股票池列表：代码/名称/市场、K线区间及有无待确认提醒。
 
-    watchlist 为主表 LEFT JOIN stock（名称）与 collect_progress（采集进度），
-    未采集/未同步基础信息的股票也能列出。按股票代码数字部分升序排列。
+    stock 为股票、关注和采集进度主表。按股票代码数字部分升序排列。
     """
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                """SELECT w.code, w.group_name, w.sort_order, w.remark,
+                """SELECT s.code, s.group_name, s.sort_order, s.remark,
                           s.name, s.market,
-                          p.first_kline_date, p.last_kline_date,
-                          p.basic_synced, p.status AS collect_status,
-                          p.error_msg, p.updated_at AS collect_updated_at,
+                          s.first_kline_date, s.last_kline_date,
+                          s.basic_synced, s.collect_status,
+                          s.error_msg, s.collect_updated_at,
                           k.close AS last_close, h.price AS latest_high_price,
-                          q.close AS display_last_close, qh.close AS display_high_price,
-                          EXISTS (SELECT 1 FROM operation_reminder r
-                                  WHERE r.code = w.code AND r.status = %s) AS has_pending_reminder
-                   FROM watchlist w
-                   LEFT JOIN stock s           ON s.code = w.code
-                   LEFT JOIN collect_progress p ON p.code = w.code
-                   LEFT JOIN daily_kline k ON k.code = w.code
+                          k.qfq_close AS display_last_close, kh.qfq_close AS display_high_price,
+                          EXISTS (SELECT 1 FROM reminder_operation r
+                                  WHERE r.code = s.code AND r.status = %s) AS has_pending_reminder
+                   FROM stock_info s
+                   LEFT JOIN stock_daily_kline k ON k.code = s.code
                      AND k.trade_date = (
-                       SELECT MAX(d.trade_date) FROM daily_kline d
-                       WHERE d.code = w.code AND d.close > 0
+                       SELECT MAX(d.trade_date) FROM stock_daily_kline d
+                       WHERE d.code = s.code AND d.close > 0
                      )
-                   LEFT JOIN extreme_record h ON h.id = (
-                     SELECT e.id FROM extreme_record e
-                     WHERE e.code = w.code AND e.record_type = %s
+                   LEFT JOIN strategy_extreme_record h ON h.id = (
+                     SELECT e.id FROM strategy_extreme_record e
+                     WHERE e.code = s.code AND e.record_type = %s
                        AND e.trade_date <= k.trade_date
                      ORDER BY e.trade_date DESC, e.id DESC LIMIT 1
                    )
-                   LEFT JOIN daily_kline_qfq q ON q.code = w.code AND q.trade_date = k.trade_date
-                   LEFT JOIN daily_kline_qfq qh ON qh.code = w.code AND qh.trade_date = h.trade_date
-                   WHERE w.enabled = 1
-                   ORDER BY CAST(SUBSTRING(w.code, 3) AS UNSIGNED), w.code""",
+                   LEFT JOIN stock_daily_kline kh ON kh.code = s.code AND kh.trade_date = h.trade_date
+                   ORDER BY CAST(SUBSTRING(s.code, 3) AS UNSIGNED), s.code""",
                 ("pending", "high"),
             )
             rows = cur.fetchall()
@@ -213,7 +204,7 @@ def search_stock(code: str) -> dict:
 def add_watchlist(req: WatchlistAddRequest) -> dict:
     """添加股票到股票池并同步历史数据。
 
-    流程: ① 加入 watchlist（已存在则标记 already）→ ② 同步基础信息（名称/市场）
+    流程: ① 加入 stock（已存在则标记 already）→ ② 同步基础信息（名称/市场）
           → ③ 拉取 [start_date, end_date] 日线落库（幂等 upsert）。
     采集失败不阻断入池：返回 status='failed' + error，前端提示但列表保留该股票。
     """
@@ -230,7 +221,7 @@ def add_watchlist(req: WatchlistAddRequest) -> dict:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT IGNORE INTO watchlist (code, group_name, remark) VALUES (%s, '默认', '')",
+                "INSERT IGNORE INTO stock_info (code, group_name, remark) VALUES (%s, '默认', '')",
                 (code,),
             )
             already = cur.rowcount == 0

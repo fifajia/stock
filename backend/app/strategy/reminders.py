@@ -30,23 +30,23 @@ def save_latest_reminder(cursor: Any, code: str, records: list[dict[str, Any]]) 
         return
     latest = max(signals, key=lambda event: (event["trade_date"], event["record_type"] == "cycle_reset"))
     cursor.execute(
-        "SELECT MAX(trade_date) AS latest_date FROM operation_reminder WHERE code = %s AND strategy_key = %s",
+        "SELECT MAX(trade_date) AS latest_date FROM reminder_operation WHERE code = %s AND strategy_key = %s",
         (code, "extreme_value"),
     )
     latest_date = cursor.fetchone()["latest_date"]
     if latest_date is not None and latest["trade_date"] <= str(latest_date):
         return
-    cursor.execute("SELECT trade_date, close FROM daily_kline_qfq WHERE code = %s", (code,))
+    cursor.execute("SELECT trade_date, qfq_close AS close FROM stock_daily_kline WHERE code = %s AND qfq_close IS NOT NULL", (code,))
     prices = {str(row["trade_date"]): float(row["close"]) for row in cursor.fetchall()}
     price = prices.get(latest["trade_date"])
     if price is None or not isfinite(price) or price <= 0:
         raise ValueError(f"{code} 缺少 {latest['trade_date']} 的真实前复权价格，请补齐展示行情后重新计算")
     cursor.execute(
-        "UPDATE operation_reminder SET status = %s WHERE code = %s AND status = %s",
+        "UPDATE reminder_operation SET status = %s WHERE code = %s AND status = %s",
         ("ignored", code, "pending"),
     )
     cursor.execute(
-        """INSERT INTO operation_reminder
+        """INSERT INTO reminder_operation
            (code, strategy_key, trade_date, reminder_type, price, reason, created_at)
            VALUES (%s, %s, %s, %s, %s, %s, %s)""",
         (code, "extreme_value", latest["trade_date"], TRADE_TYPES[latest["record_type"]],

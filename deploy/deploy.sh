@@ -8,13 +8,19 @@ PROJECT_DIR=$(cd -- "$DEPLOY_DIR/.." && pwd -P)
 ENV_FILE="$DEPLOY_DIR/compose.env"
 CREDENTIAL_FILE="$DEPLOY_DIR/initial-admin.json"
 PUBLIC_IP=${1:-服务器公网IP}
+RESET_DATABASE=false
 PHASE=环境检查
 TEMP_FILE=''
 
 fail() { printf '错误（阶段：%s）：%s\n' "$PHASE" "$*" >&2; exit 1; }
 on_error() {
     local code=$?
-    printf '\n部署失败，阶段：%s（退出码 %s）。未删除数据库卷。\n' "$PHASE" "$code" >&2
+    printf '\n部署失败，阶段：%s（退出码 %s）。\n' "$PHASE" "$code" >&2
+    if [[ $RESET_DATABASE == true ]]; then
+        printf '本次选择了清空数据库重部署，请检查上述阶段及数据库状态。\n' >&2
+    else
+        printf '未删除数据库卷。\n' >&2
+    fi
     printf '排查：cd %q && docker compose --env-file deploy/compose.env logs --tail=100 mysql backend frontend\n' "$PROJECT_DIR" >&2
     exit "$code"
 }
@@ -23,8 +29,12 @@ trap on_error ERR
 trap cleanup EXIT
 
 [[ $(uname -s) == Linux ]] || fail '请在部署服务器的 Linux Bash 中执行。'
-(( $# <= 1 )) || fail '用法：bash deploy/deploy.sh [服务器公网IPv4]'
-if (( $# == 1 )); then
+(( $# <= 2 )) || fail '用法：bash deploy/deploy.sh [服务器公网IPv4] [--reset-database]'
+if (( $# == 2 )); then
+    [[ $2 == --reset-database ]] || fail '第二个参数只支持 --reset-database（清空数据库重部署）。'
+    RESET_DATABASE=true
+fi
+if (( $# >= 1 )); then
     [[ $PUBLIC_IP =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || fail '参数须为服务器公网 IPv4 地址。'
     IFS=. read -r -a octets <<< "$PUBLIC_IP"
     for octet in "${octets[@]}"; do
@@ -52,7 +62,7 @@ compose() {
 
 PHASE=生成或沿用服务器配置
 if [[ ! -f $ENV_FILE ]]; then
-    if docker volume inspect stock_mysql_data >/dev/null 2>&1; then
+    if [[ $RESET_DATABASE != true ]] && docker volume inspect stock_mysql_data >/dev/null 2>&1; then
         fail '已有 stock_mysql_data 卷但缺失 deploy/compose.env。请恢复原数据库密码配置后重试。'
     fi
     TEMP_FILE=$(mktemp "$DEPLOY_DIR/.compose.env.XXXXXX")
@@ -72,6 +82,15 @@ compose config --quiet
 
 PHASE=构建镜像
 compose build --pull backend frontend
+if [[ $RESET_DATABASE == true ]]; then
+    PHASE=清空旧数据库
+    printf '已选择 --reset-database：清空 stock_mysql_data，股票、行情、策略结果、提醒及平台账号将全部重新初始化。\n'
+    compose down
+    if docker volume inspect stock_mysql_data >/dev/null 2>&1; then
+        docker volume rm stock_mysql_data
+    fi
+    rm -f -- "$CREDENTIAL_FILE"
+fi
 PHASE=启动并等待容器健康
 compose up -d --wait --wait-timeout 300
 

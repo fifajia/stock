@@ -87,7 +87,7 @@ npm run dev
 
 ### Docker（部署用，开发不建议）
 
-本机继续使用上述裸启方式；服务器使用 Compose 运行 Nginx 前端、Python 后端和 MySQL。首次部署、数据库初始化、账号创建、完整建表 SQL、HTTPS 及备份恢复见独立的 [腾讯云 Compose 部署说明](docs/06-腾讯云Compose部署说明.md)。
+本机继续使用上述裸启方式；服务器使用 Compose 运行 Nginx 前端、Python 后端和 MySQL。首次初始化、日常启停与更新、部署目录和数据库数据位置见 [腾讯云 Compose 部署说明](docs/06-腾讯云Compose部署说明.md)。
 
 ```bash
 # 以下仅在服务器的项目根目录执行
@@ -97,4 +97,4 @@ sudo bash deploy/deploy.sh 你的服务器公网IP
 sudo cat deploy/initial-admin.json
 ```
 
-默认访问 `http://服务器IP:8899`，无需域名；腾讯云安全组和服务器防火墙需放行 TCP 8899，不占用宿主机 80 端口。MySQL 使用固定命名卷 `stock_mysql_data`，日常更新不删除数据；不要执行 `docker compose down -v`。现有数据库迁移需另行导出、导入，不会自动同步本机数据。
+默认访问 `http://服务器IP:8899`，无需域名；腾讯云安全组和服务器防火墙需放行 TCP 8899，不占用宿主机 80 端口。MySQL 使用固定命名卷 `stock_mysql_data`，日常更新保留数据。需要按最新七表结构清空重部署时，明确执行 `sudo bash deploy/deploy.sh 服务器公网IPv4 --reset-database`：删除该专用卷中的全部旧数据和账号，再自动初始化；不处理历史迁移，也不会自动同步或删除本机裸启数据库。详细步骤见 docs/06。

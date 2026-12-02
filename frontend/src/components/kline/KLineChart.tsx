@@ -72,10 +72,10 @@ registerIndicator<Partial<ExtremeLevels>>({
     const { result } = indicator
     const from = Math.max(0, visibleRange.realFrom)
     const to = Math.min(result.length, visibleRange.to)
-    ctx.lineWidth = 1
+    ctx.lineWidth = 2
     ctx.font = '11px sans-serif'
     ctx.textBaseline = 'bottom'
-    ctx.setLineDash([4, 5])
+    ctx.setLineDash([8, 3])
     for (let start = from; start < to;) {
       const levels = result[start]
       let end = start + 1
@@ -88,7 +88,7 @@ registerIndicator<Partial<ExtremeLevels>>({
         const y = yAxis.convertToPixel(price)
         if (y < 0 || y > bounding.height) continue
         ctx.strokeStyle = ctx.fillStyle = line.color
-        ctx.globalAlpha = 0.4
+        ctx.globalAlpha = 0.85
         ctx.beginPath()
         ctx.moveTo(left, y)
         ctx.lineTo(right, y)
@@ -195,6 +195,7 @@ export type SubIndicator = 'VOL' | 'MACD' | 'KDJ' | 'RSI'
 interface Props {
   /** 当前周期下要展示的 K 线（升序） */
   data: ChartBar[]
+  dailyBars: ChartBar[]
   /** 主图均线周期，如 [5, 10, 20, 60]；空数组=不叠加 */
   mas?: number[]
   /** 副图指标；null=关闭副图 */
@@ -209,6 +210,7 @@ interface Props {
 
 export default function KLineChart({
   data,
+  dailyBars,
   mas = [5, 10, 20],
   sub = 'VOL',
   extreme = null,
@@ -291,7 +293,7 @@ export default function KLineChart({
     const upperLanes = new Map<number, number>()
     const lowerLanes = new Map<number, number>()
     const boundaryTimestamps = new Set<number>()
-    for (const period of [...extreme.periods].reverse()) {
+    for (const period of [...extreme.display_periods].reverse()) {
       const label = period.status === 'initial' ? '初始观察' : `${period.status === 'current' ? '当前' : ''}周期 ${period.number}`
       const boundaryTimestamp = timestamp(period.start_date)
       chart.createOverlay({
@@ -333,7 +335,7 @@ export default function KLineChart({
           onMouseEnter: () => setMarkerCursor(true),
           onMouseLeave: () => setMarkerCursor(false),
           onClick: () => {
-            setEventDetail(`${label} · ${text} · ${event.trade_date} · ${priceLabel} ${fmtPrice(displayPrice(event.trade_date, event.price))} · 策略按后复权计算`)
+            setEventDetail(`${label} · ${text} · ${event.trade_date} · ${priceLabel} ${fmtPrice(displayPrice(event.trade_date, event.price))}`)
             onEventClick?.(event)
             return true
           },
@@ -348,31 +350,37 @@ export default function KLineChart({
 
   useEffect(() => {
     if (!chart || !extreme || !data.length || warningDropPercent === undefined) return
-    const changes = new Map<number, Partial<ExtremeLevels>>()
+    const changes: [number, Partial<ExtremeLevels>][] = []
     const multiplier = 1 - warningDropPercent / 100
-    for (const period of [...extreme.periods].reverse()) {
+    for (const period of [...extreme.display_periods].reverse()) {
       if (period.status === 'initial') continue
-      for (const high of period.highs) {
-        const price = displayPrice(high.trade_date, high.price)
-        changes.set(eventTime(high.trade_date), { high: price, threshold: price * multiplier })
+      const start = eventTime(period.start_date)
+      const end = period.end_date ? eventTime(period.end_date) : Infinity
+      let high = 0
+      for (const bar of dailyBars) {
+        if (bar.timestamp < start) continue
+        if (bar.timestamp >= end) break
+        if (bar.close > high) {
+          high = bar.close
+          changes.push([bar.timestamp, { high, threshold: high * multiplier }])
+        }
       }
-      if (period.end_date) changes.set(eventTime(period.end_date), {})
+      if (Number.isFinite(end)) changes.push([end, {}])
     }
-    if (!changes.size) return
+    if (!changes.length) return
 
-    const boundaries = [...changes].sort(([first], [second]) => first - second)
     let next = 0
     let levels: Partial<ExtremeLevels> = {}
     const values = data.map(({ timestamp }) => {
-      while (next < boundaries.length && boundaries[next][0] <= timestamp) {
-        levels = boundaries[next][1]
+      while (next < changes.length && changes[next][0] <= timestamp) {
+        levels = changes[next][1]
         next++
       }
       return levels
     })
     chart.createIndicator({ name: EXTREME_LEVELS_INDICATOR, extendData: values }, true, { id: 'candle_pane' })
     return () => { chart.removeIndicator('candle_pane', EXTREME_LEVELS_INDICATOR) }
-  }, [chart, data, extreme, displayPrice, warningDropPercent])
+  }, [chart, data, dailyBars, extreme, warningDropPercent])
 
   useEffect(() => {
     if (!chart || !focusEvent || !data.length) return

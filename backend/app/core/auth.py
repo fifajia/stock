@@ -69,7 +69,7 @@ def current_user(request: Request) -> User:
         with conn.cursor() as cursor:
             cursor.execute(
                 """SELECT u.id, u.username, u.role FROM user_session s
-                   JOIN app_user u ON u.id = s.user_id
+                   JOIN user_account u ON u.id = s.user_id
                    WHERE s.token_hash = %s AND s.expires_at > %s AND u.enabled = 1""",
                 (token_hash(token), utcnow()),
             )

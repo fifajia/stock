@@ -62,7 +62,7 @@ export default function Analysis() {
   const [selectedEvent, setSelectedEvent] = useState<Pick<ExtremeEvent, 'id' | 'cycle_no'> | null>(null)
   const chartSection = useRef<HTMLDivElement>(null)
   const [showExtreme, setShowExtreme] = useState(true)
-  const [showStrategyPanel, setShowStrategyPanel] = useState(false)
+  const [showStrategyPanel, setShowStrategyPanel] = useState(true)
   const [strategyWidth, setStrategyWidth] = useState(30)
   const analysisLayout = useRef<HTMLDivElement>(null)
   const resizeStart = useRef({ x: 0, width: 0, layoutWidth: 0 })
@@ -345,7 +345,9 @@ export default function Analysis() {
       </div>
 
       {/* ===== ③ K 线图 ===== */}
-      <div ref={chartSection} className="h-[calc(100vh-260px)] min-h-[520px] scroll-mt-4 px-3 pb-2 pt-2">
+      <div ref={chartSection} className="h-[calc(100vh-260px)] min-h-[520px] scroll-mt-4 px-3 pb-2 pt-2" onClick={() => {
+        if (viewBars.length > 0 && !detailErr && !daily?.qfq_error) setShowStrategyPanel(true)
+      }}>
         {detailErr || daily?.qfq_error ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-rose-500">
             <AlertTriangle className="h-5 w-5" />
@@ -360,6 +362,7 @@ export default function Analysis() {
           </div>
         ) : (
           <KLineChart
+            dailyBars={viewBars}
             data={displayBars}
             mas={mas}
             sub={sub}

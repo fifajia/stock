@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -22,10 +23,22 @@ spec.loader.exec_module(bootstrap)
 
 
 class BootstrapTests(unittest.TestCase):
-    def connection(self, tables=None, rows=None):
+    def test_fresh_schema_contains_only_current_tables(self):
+        schema = (ROOT / "backend/sql/schema.sql").read_text()
+        tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS `(\w+)`", schema))
+        self.assertEqual(tables, bootstrap.TABLES)
+        self.assertNotRegex(schema, r"\b(?:DROP|ALTER|RENAME)\b")
+        self.assertNotIn("strategy_result", schema)
+        self.assertIn("INSERT IGNORE INTO `strategy_config`", schema)
+
+    def connection(self, tables=None, rows=None, columns=None):
         conn = MagicMock()
         cursor = conn.cursor.return_value.__enter__.return_value
-        cursor.fetchall.return_value = [{"name": name} for name in (bootstrap.TABLES if tables is None else tables)]
+        cursor.fetchall.side_effect = [
+            [{"name": name} for name in (bootstrap.TABLES if tables is None else tables)],
+            [{"table_name": table, "column_name": column}
+             for table, column in (bootstrap.STORAGE_COLUMNS if columns is None else columns)],
+        ]
         cursor.fetchone.side_effect = rows or [{"strategy_key": "extreme_value"}, None]
         return conn, cursor
 
@@ -50,7 +63,8 @@ class BootstrapTests(unittest.TestCase):
 
     def test_partial_schema_and_missing_operator_abort(self):
         scenarios = [
-            self.connection(tables={"app_user"}),
+            self.connection(tables={"user_account"}),
+            self.connection(columns=set()),
             self.connection(rows=[{"strategy_key": "extreme_value"}, {"id": 1}, None]),
         ]
         for conn, _ in scenarios:
@@ -101,6 +115,8 @@ class DeploymentScriptTests(unittest.TestCase):
         fake = '''import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
+with Path(os.environ['TEST_DEPLOY_LOG']).open('a') as log:
+    log.write(json.dumps(args) + '\\n')
 if Path(sys.argv[0]).name == 'curl':
     if os.environ.get('FAIL_HTTP'):
         sys.exit(22)
@@ -108,6 +124,10 @@ if Path(sys.argv[0]).name == 'curl':
         print('{"status":"ok"}')
 elif args[:2] == ['volume', 'inspect']:
     sys.exit(0 if os.environ.get('HAS_VOLUME') else 1)
+elif args[:2] == ['volume', 'rm']:
+    if os.environ.get('FAIL_REMOVE'):
+        sys.exit(8)
+    Path(os.environ['TEST_DEPLOY_STATE']).unlink(missing_ok=True)
 elif '--help' in args:
     print('--wait-timeout')
 elif 'build' in args and os.environ.get('FAIL_BUILD'):
@@ -128,11 +148,13 @@ elif 'verify' in args:
             executable = binaries / name
             executable.write_text(f"#!{sys.executable}\n" + fake)
             executable.chmod(0o700)
-        self.environment = {**os.environ, "PATH": str(binaries) + ":" + os.environ["PATH"], "TEST_DEPLOY_STATE": str(self.root / "state")}
+        self.environment = {**os.environ, "PATH": str(binaries) + ":" + os.environ["PATH"],
+                            "TEST_DEPLOY_STATE": str(self.root / "state"),
+                            "TEST_DEPLOY_LOG": str(self.root / "commands.jsonl")}
 
-    def run_deploy(self, **overrides):
+    def run_deploy(self, reset=False, **overrides):
         return subprocess.run(
-            ["bash", str(self.root / "deploy/deploy.sh"), "203.0.113.10"],
+            ["bash", str(self.root / "deploy/deploy.sh"), "203.0.113.10", *(["--reset-database"] if reset else [])],
             env={**self.environment, **overrides}, capture_output=True, text=True, timeout=20,
         )
 
@@ -165,6 +187,46 @@ elif 'verify' in args:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("部署失败", result.stderr)
             self.assertNotIn("部署成功", result.stdout)
+
+    def test_reset_recreates_database_and_admin_after_build(self):
+        first = self.run_deploy()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        original_config = (self.root / "deploy/compose.env").read_bytes()
+        log = self.root / "commands.jsonl"
+        log.write_text("")
+        result = self.run_deploy(reset=True, HAS_VOLUME="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = [json.loads(line) for line in log.read_text().splitlines()]
+        build = next(index for index, command in enumerate(commands) if "build" in command)
+        down = next(index for index, command in enumerate(commands) if command[-1] == "down")
+        remove = commands.index(["volume", "rm", "stock_mysql_data"])
+        up = next(index for index, command in enumerate(commands) if "up" in command and "--help" not in command)
+        self.assertLess(build, down)
+        self.assertLess(down, remove)
+        self.assertLess(remove, up)
+        self.assertEqual(original_config, (self.root / "deploy/compose.env").read_bytes())
+        self.assertIn("已创建首个平台", result.stdout)
+
+    def test_reset_build_failure_keeps_database(self):
+        result = self.run_deploy(reset=True, FAIL_BUILD="1", HAS_VOLUME="1")
+        self.assertNotEqual(result.returncode, 0)
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
+        self.assertNotIn(["volume", "rm", "stock_mysql_data"], commands)
+        self.assertFalse(any(command[-1] == "down" for command in commands))
+
+    def test_reset_volume_failure_does_not_start_services(self):
+        result = self.run_deploy(reset=True, HAS_VOLUME="1", FAIL_REMOVE="1")
+        self.assertNotEqual(result.returncode, 0)
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
+        self.assertFalse(any("up" in command and "--help" not in command for command in commands))
+
+    def test_regular_deploy_never_removes_database(self):
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
+        self.assertNotIn(["volume", "rm", "stock_mysql_data"], commands)
+        self.assertNotIn("app_user", (ROOT / "docker-compose.yml").read_text())
+        self.assertIn("SELECT id FROM user_account LIMIT 0", (ROOT / "docker-compose.yml").read_text())
 
 
 if __name__ == "__main__":

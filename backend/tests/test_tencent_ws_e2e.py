@@ -15,7 +15,7 @@ from app.collector.datasources.tencent_ws import TencentWSDataSource
 from app.db.connection import get_connection
 
 UPSERT_SQL = """
-INSERT INTO daily_kline (code, trade_date, open, high, low, close, volume, source)
+INSERT INTO stock_daily_kline (code, trade_date, open, high, low, close, volume, source)
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
 AS new
 ON DUPLICATE KEY UPDATE
@@ -53,7 +53,7 @@ def fetch_and_save(code: str, start: str, end: str) -> None:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT COUNT(*) n, MIN(trade_date) mn, MAX(trade_date) mx, "
-                "SUM(CASE WHEN volume < 0 THEN 1 ELSE 0 END) bad FROM daily_kline WHERE code=%s",
+                "SUM(CASE WHEN volume < 0 THEN 1 ELSE 0 END) bad FROM stock_daily_kline WHERE code=%s",
                 (code,),
             )
             row = cur.fetchone()

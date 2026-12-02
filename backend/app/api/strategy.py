@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from app.db.connection import get_connection
 from app.strategy.registry import get_definition
 from app.collector.datasources.tencent_ws import normalize_code
-from app.strategy.strategies.extreme_value import ExtremeValueStrategy, summarize_records
+from app.strategy.strategies.extreme_value import ExtremeValueStrategy, build_display_periods, summarize_records
 
 router = APIRouter(prefix="/api/strategies", tags=["strategies"])
 
@@ -26,11 +26,11 @@ def calculate_extreme(code: str) -> dict[str, Any]:
     conn = get_connection()
     try:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT params FROM strategy WHERE strategy_key = %s", ("extreme_value",))
+            cursor.execute("SELECT params FROM strategy_config WHERE strategy_key = %s", ("extreme_value",))
             config = cursor.fetchone()
             if config is None:
                 raise HTTPException(status_code=404, detail="极值策略配置不存在")
-            cursor.execute("SELECT trade_date, open, high, low, close FROM daily_kline WHERE code = %s ORDER BY trade_date", (code,))
+            cursor.execute("SELECT trade_date, open, high, low, close FROM stock_daily_kline WHERE code = %s ORDER BY trade_date", (code,))
             rows = cursor.fetchall()
             if not rows:
                 raise HTTPException(status_code=400, detail="该股票没有本地日线，请先采集数据")
@@ -55,22 +55,36 @@ def get_extreme_results(code: str) -> dict[str, Any]:
     conn = get_connection()
     try:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT trade_date, close FROM daily_kline WHERE code = %s AND close > 0 ORDER BY trade_date", (code,))
+            cursor.execute("SELECT trade_date, close FROM stock_daily_kline WHERE code = %s AND close > 0 ORDER BY trade_date", (code,))
             closes = cursor.fetchall()
             dates = {"first_date": closes[0]["trade_date"] if closes else None,
                      "last_date": closes[-1]["trade_date"] if closes else None}
-            cursor.execute("SELECT id, trade_date, record_type, price, close_price, reason, recorded_at, cycle_no, is_latest_extreme FROM extreme_record WHERE code = %s ORDER BY id", (code,))
+            cursor.execute("SELECT id, trade_date, record_type, price, close_price, reason, recorded_at, cycle_no, is_latest_extreme FROM strategy_extreme_record WHERE code = %s ORDER BY id", (code,))
             rows = cursor.fetchall()
-            cursor.execute("SELECT trade_date, close FROM daily_kline_qfq WHERE code = %s", (code,))
+            cursor.execute(
+                """SELECT trade_date, qfq_close AS close FROM stock_daily_kline
+                   WHERE code = %s AND qfq_close IS NOT NULL ORDER BY trade_date""",
+                (code,),
+            )
             display_closes = cursor.fetchall()
+            config = {}
+            if rows and display_closes:
+                cursor.execute("SELECT params FROM strategy_config WHERE strategy_key = %s", ("extreme_value",))
+                config = (cursor.fetchone() or {}).get("params") or {}
     finally:
         conn.close()
     records = [{**row, "trade_date": str(row["trade_date"]), "price": float(row["price"]),
                 "close_price": float(row["close_price"])} for row in rows]
+    summary = summarize_records(records, str(dates["first_date"]) if dates["first_date"] else None,
+                                str(dates["last_date"]) if dates["last_date"] else None, closes, display_closes)
+    if isinstance(config, str):
+        config = json.loads(config)
+    display_dates = {row["trade_date"] for row in display_closes}
+    complete = display_dates.issuperset(row["trade_date"] for row in closes)
+    display_periods = build_display_periods(summary, display_closes, config) if complete and display_closes else []
     return {"code": code, "calculated_at": max((row["recorded_at"] for row in rows), default=None),
             "last_close": float(closes[-1]["close"]) if closes else None,
-            **summarize_records(records, str(dates["first_date"]) if dates["first_date"] else None,
-                                str(dates["last_date"]) if dates["last_date"] else None, closes, display_closes)}
+            **summary, "display_periods": display_periods}
 
 
 class StrategyUpdateRequest(BaseModel):
@@ -97,7 +111,7 @@ def list_strategies() -> list[dict[str, Any]]:
         with conn.cursor() as cur:
             cur.execute(
                 """SELECT strategy_key, display_name, description, enabled, params, updated_at
-                   FROM strategy ORDER BY sort_order, strategy_key"""
+                   FROM strategy_config ORDER BY sort_order, strategy_key"""
             )
             return [_serialize(row) for row in cur.fetchall()]
     finally:
@@ -111,7 +125,7 @@ def update_strategy(strategy_key: str, req: StrategyUpdateRequest) -> dict[str, 
         with conn.cursor() as cur:
             cur.execute(
                 """SELECT strategy_key, display_name, description, enabled, params, updated_at
-                   FROM strategy WHERE strategy_key = %s""",
+                   FROM strategy_config WHERE strategy_key = %s""",
                 (strategy_key,),
             )
             row = cur.fetchone()
@@ -125,13 +139,13 @@ def update_strategy(strategy_key: str, req: StrategyUpdateRequest) -> dict[str, 
                 raise HTTPException(status_code=400, detail=f"策略配置无效: {exc}") from exc
 
             cur.execute(
-                """UPDATE strategy SET enabled = %s, params = %s, updated_at = %s
+                """UPDATE strategy_config SET enabled = %s, params = %s, updated_at = %s
                    WHERE strategy_key = %s""",
                 (int(req.enabled), json.dumps(config, ensure_ascii=False), datetime.now(), strategy_key),
             )
             cur.execute(
                 """SELECT strategy_key, display_name, description, enabled, params, updated_at
-                   FROM strategy WHERE strategy_key = %s""",
+                   FROM strategy_config WHERE strategy_key = %s""",
                 (strategy_key,),
             )
             updated = cur.fetchone()

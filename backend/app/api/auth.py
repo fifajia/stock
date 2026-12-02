@@ -34,7 +34,7 @@ def login(body: LoginRequest, request: Request, response: Response) -> AuthRespo
     conn = get_connection()
     try:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT * FROM app_user WHERE username = %s FOR UPDATE", (body.username,))
+            cursor.execute("SELECT * FROM user_account WHERE username = %s FOR UPDATE", (body.username,))
             row = cursor.fetchone()
             locked = row is not None and row["locked_until"] is not None and row["locked_until"] > now
             if locked:
@@ -44,12 +44,12 @@ def login(body: LoginRequest, request: Request, response: Response) -> AuthRespo
                 if row is not None:
                     attempts = (row["failed_attempts"] if row["locked_until"] is None else 0) + 1
                     cursor.execute(
-                        "UPDATE app_user SET failed_attempts = %s, locked_until = %s WHERE id = %s",
+                        "UPDATE user_account SET failed_attempts = %s, locked_until = %s WHERE id = %s",
                         (attempts, now + timedelta(minutes=5) if attempts >= 5 else None, row["id"]),
                     )
                 conn.commit()
                 raise HTTPException(status_code=401, detail="用户名或密码错误，或账号已停用")
-            cursor.execute("UPDATE app_user SET failed_attempts = 0, locked_until = NULL WHERE id = %s", (row["id"],))
+            cursor.execute("UPDATE user_account SET failed_attempts = 0, locked_until = NULL WHERE id = %s", (row["id"],))
             cursor.execute("DELETE FROM user_session WHERE expires_at <= %s", (now,))
             old_token = request.cookies.get(COOKIE_NAME)
             if old_token:

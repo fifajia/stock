@@ -221,7 +221,7 @@ def test_cli_create_and_password_reset():
     with patch("app.manage_users.get_connection", return_value=connection), patch("app.manage_users.getpass", return_value=PASSWORD), patch("sys.argv", ["manage_users", "create", "alice", "--role", "reader"]):
         main()
     insert = cursor.execute.call_args_list[-1]
-    assert insert.args[0].startswith("INSERT INTO app_user")
+    assert insert.args[0].startswith("INSERT INTO user_account")
     assert insert.args[1][0] == "alice" and insert.args[1][2] == "reader"
     assert verify_password(PASSWORD, insert.args[1][1])
     connection, cursor = database({"id": 1})

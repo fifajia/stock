@@ -22,7 +22,7 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=TCP -h127.0.0.1 -u"$${MYSQL_USER}" --database=stock -e 'SELECT id FROM app_user LIMIT 0' >/dev/null 2>&1
+        - MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=TCP -h127.0.0.1 -u"$${MYSQL_USER}" --database=stock -e 'SELECT id FROM user_account LIMIT 0' >/dev/null 2>&1
       interval: 10s
       timeout: 5s
       retries: 12

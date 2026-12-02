@@ -35,7 +35,7 @@ export interface WatchlistItem {
   /** 采集状态: pending / running / success / failed；无记录=未采集 */
   collect_status?: string | null
   error_msg?: string
-  collect_updated_at?: string
+  collect_updated_at?: string | null
 }
 
 /** 实时搜索候选（GET /api/watchlist/search） */
@@ -185,6 +185,7 @@ export interface ExtremeResult {
   last_close: number | null
   completed_count: number
   periods: ExtremePeriod[]
+  display_periods: ExtremePeriod[]
   records: ExtremeEvent[]
 }
 

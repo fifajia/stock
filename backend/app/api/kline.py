@@ -43,11 +43,10 @@ def list_kline_stocks() -> list[dict]:
                           COUNT(*)                                    AS cnt,
                           MIN(k.trade_date)                           AS first_date,
                           MAX(k.trade_date)                           AS last_date
-                   FROM daily_kline k
-                   LEFT JOIN stock s     ON s.code = k.code
-                   LEFT JOIN watchlist w ON w.code = k.code AND w.enabled = 1
-                   GROUP BY k.code, s.name, s.market, w.sort_order
-                   ORDER BY w.sort_order IS NULL, w.sort_order, k.code"""
+                   FROM stock_daily_kline k
+                   LEFT JOIN stock_info s     ON s.code = k.code
+                   GROUP BY k.code, s.name, s.market, s.sort_order
+                   ORDER BY s.sort_order IS NULL, s.sort_order, k.code"""
             )
             rows = []
             for r in cur.fetchall():
@@ -91,7 +90,7 @@ def get_kline(
         name, market = "", ""
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT name, market FROM stock WHERE code=%s", (code,)
+                "SELECT name, market FROM stock_info WHERE code=%s", (code,)
             )
             row = cur.fetchone()
             if row:
@@ -109,17 +108,19 @@ def get_kline(
 
         with conn.cursor() as cur:
             cur.execute(
-                f"""SELECT trade_date, open, high, low, close, pre_close, volume, amount
-                    FROM daily_kline
+                f"""SELECT trade_date, open, high, low, close, pre_close, volume, amount,
+                           qfq_open, qfq_high, qfq_low, qfq_close
+                    FROM stock_daily_kline
                     WHERE {where}
                     ORDER BY trade_date ASC""",
                 tuple(params),
             )
             rows = cur.fetchall()
 
-        with conn.cursor() as cur:
-            cur.execute("SELECT trade_date, open, high, low, close, volume FROM daily_kline_qfq WHERE code=%s ORDER BY trade_date", (code,))
-            qfq_by_date = {row["trade_date"]: row for row in cur.fetchall()}
+        qfq_by_date = {
+            row["trade_date"]: {key: row["qfq_" + key] for key in ("open", "high", "low", "close")}
+            for row in rows if all(row["qfq_" + key] is not None for key in ("open", "high", "low", "close"))
+        }
         paired = [qfq_by_date[row["trade_date"]] for row in rows if row["trade_date"] in qfq_by_date]
         qfq_error = None if len(paired) == len(rows) else "前复权行情未完整同步，请在股票管理中更新数据"
 

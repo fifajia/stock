@@ -8,7 +8,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from app.api.operation_reminders import BatchConfirmationRequest, ConfirmationRequest, confirm_reminder, confirm_reminders, pending_count
+from app.api.operation_reminders import BatchConfirmationRequest, ConfirmationRequest, confirm_reminder, confirm_reminders, list_reminders, pending_count
 from app.api.strategy import get_extreme_results
 from app.core.auth import COOKIE_NAME, User, csrf_token, current_user
 from app.main import app
@@ -23,18 +23,18 @@ def database():
     db = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES, check_same_thread=False)
     db.row_factory = sqlite3.Row
     db.executescript("""
-        CREATE TABLE stock (code TEXT PRIMARY KEY, name TEXT);
-        INSERT INTO stock VALUES ('sh600000', '浦发银行'), ('sz000001', '平安银行'), ('sh600001', '测试股票');
-        CREATE TABLE app_user (id INTEGER PRIMARY KEY, username TEXT);
-        INSERT INTO app_user VALUES (1, 'operator');
-        CREATE TABLE daily_kline (code TEXT, trade_date DATE, close NUMERIC);
-        CREATE TABLE daily_kline_qfq (code TEXT, trade_date DATE, close NUMERIC);
-        CREATE TABLE extreme_record (
+        CREATE TABLE stock_info (code TEXT PRIMARY KEY, name TEXT);
+        INSERT INTO stock_info VALUES ('sh600000', '浦发银行'), ('sz000001', '平安银行'), ('sh600001', '测试股票');
+        CREATE TABLE user_account (id INTEGER PRIMARY KEY, username TEXT);
+        INSERT INTO user_account VALUES (1, 'operator');
+        CREATE TABLE stock_daily_kline (code TEXT, trade_date DATE, close NUMERIC, qfq_close NUMERIC);
+        CREATE TABLE strategy_config (strategy_key TEXT PRIMARY KEY, params TEXT);
+        CREATE TABLE strategy_extreme_record (
             id INTEGER PRIMARY KEY, code TEXT, trade_date DATE, record_type TEXT,
             price NUMERIC, close_price NUMERIC, reason TEXT, cycle_no INTEGER,
             is_latest_extreme INTEGER, recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-        CREATE TABLE operation_reminder (
+        CREATE TABLE reminder_operation (
             id INTEGER PRIMARY KEY, code TEXT, strategy_key TEXT, trade_date DATE,
             reminder_type TEXT, price NUMERIC, reason TEXT, status TEXT DEFAULT 'pending',
             confirmed_by INTEGER, confirmed_at TIMESTAMP, created_at TIMESTAMP,
@@ -64,19 +64,17 @@ def database():
 
 def calculate(db, prices, *, display_prices=None, code=CODE):
     days = pd.date_range("2020-01-01", periods=len(prices))
-    db.execute("DELETE FROM daily_kline WHERE code = ?", (code,))
-    db.execute("DELETE FROM daily_kline_qfq WHERE code = ?", (code,))
-    db.executemany("INSERT INTO daily_kline VALUES (?, ?, ?)",
-                   [(code, day.date(), price) for day, price in zip(days, prices)])
-    db.executemany("INSERT INTO daily_kline_qfq VALUES (?, ?, ?)",
-                   [(code, day.date(), price) for day, price in
-                    zip(days, display_prices if display_prices is not None else [p / 10 + 1 for p in prices])])
+    db.execute("DELETE FROM stock_daily_kline WHERE code = ?", (code,))
+    display = display_prices if display_prices is not None else [price / 10 + 1 for price in prices]
+    db.executemany("INSERT INTO stock_daily_kline VALUES (?, ?, ?, ?)",
+                   [(code, day.date(), price, display[index] if index < len(display) else None)
+                    for index, (day, price) in enumerate(zip(days, prices))])
     db.commit()
     return ExtremeValueStrategy().calculate_and_save(pd.DataFrame({"trade_date": days, "close": prices}), {"code": code})
 
 
 def reminders(db):
-    return [dict(row) for row in db.execute("SELECT * FROM operation_reminder ORDER BY trade_date")]
+    return [dict(row) for row in db.execute("SELECT * FROM reminder_operation ORDER BY trade_date")]
 
 
 def test_first_calculation_only_saves_last_b_after_multiple_b_s(database):
@@ -147,14 +145,43 @@ def test_floor_reason_matches_details_and_uses_real_qfq_price(database):
     assert row["price"] == 6.9
 
 
+def test_latest_qfq_rebuilds_display_without_rewriting_signals(database):
+    db, _ = database
+    calculate(db, [40, 100, 95, 65], display_prices=[4, 10, 9.5, 6.5])
+    reminder = reminders(db)[0]
+    confirm_reminder(reminder["id"], ConfirmationRequest(status="completed"), USER)
+    stored = reminders(db)
+    old = get_extreme_results(CODE)
+    assert old["display_periods"][0]["high"]["trade_date"] == "2020-01-02"
+
+    for day, close in (("2020-01-01", 3), ("2020-01-02", 8), ("2020-01-03", 9), ("2020-01-04", 5)):
+        db.execute("UPDATE stock_daily_kline SET qfq_close = ? WHERE code = ? AND trade_date = ?", (close, CODE, day))
+    db.commit()
+
+    updated = get_extreme_results(CODE)
+    period = updated["display_periods"][0]
+    assert (period["high"]["trade_date"], period["high"]["price"]) == ("2020-01-03", 9)
+    assert (period["low"]["trade_date"], period["low"]["price"]) == ("2020-01-04", 5)
+    assert period["cycle_start"]["display_reason"] == "初始点 3.00 × 2.2 = 6.60"
+    assert period["warnings"][0]["display_reason"] == "35% 警戒参考价 5.85"
+    assert [(row["id"], row["trade_date"], row["price"]) for row in updated["records"]] == [
+        (row["id"], row["trade_date"], row["price"]) for row in old["records"]
+    ]
+    visible = list_reminders(code=CODE, page=1, page_size=10)["items"][0]
+    assert (visible["id"], visible["price"], visible["status"], visible["confirmed_by"]) == (
+        reminder["id"], 5, "completed", USER.id
+    )
+    assert reminders(db) == stored
+
+
 def test_missing_qfq_rolls_back_strategy_and_notification(database):
     db, conn = database
     calculate(db, [40, 100])
-    original = [dict(row) for row in db.execute("SELECT * FROM extreme_record")]
+    original = [dict(row) for row in db.execute("SELECT * FROM strategy_extreme_record")]
     with pytest.raises(ValueError, match="真实前复权价格"):
         calculate(db, [40, 100, 65], display_prices=[5, 11])
     assert reminders(db) == []
-    assert [dict(row) for row in db.execute("SELECT * FROM extreme_record")] == original
+    assert [dict(row) for row in db.execute("SELECT * FROM strategy_extreme_record")] == original
     conn.rollback.assert_called_once()
 
 
@@ -260,7 +287,7 @@ def test_batch_write_failure_rolls_back_all_updates(database):
     db, conn = database
     ids = create_three_reminders(db)
     db.executescript("""
-        CREATE TRIGGER reject_second_confirmation BEFORE UPDATE ON operation_reminder
+        CREATE TRIGGER reject_second_confirmation BEFORE UPDATE ON reminder_operation
         WHEN OLD.id = 2 BEGIN SELECT RAISE(ABORT, 'confirmation failed'); END;
     """)
     original = reminders(db)
@@ -314,7 +341,7 @@ def test_new_signal_ignores_all_old_pending_only_for_same_stock(database):
     calculate(db, [40, 100, 65])
     calculate(db, [40, 100, 65], code="sz000001")
     db.execute(
-        "INSERT INTO operation_reminder (code, strategy_key, trade_date, status) VALUES (?, ?, ?, ?)",
+        "INSERT INTO reminder_operation (code, strategy_key, trade_date, status) VALUES (?, ?, ?, ?)",
         (CODE, "extreme_value", date(2020, 1, 2), "pending"),
     )
     db.commit()
@@ -328,13 +355,13 @@ def test_insert_failure_rolls_back_auto_ignore_and_strategy(database):
     db, conn = database
     calculate(db, [40, 100, 65])
     original = reminders(db)
-    original_events = [dict(row) for row in db.execute("SELECT * FROM extreme_record")]
+    original_events = [dict(row) for row in db.execute("SELECT * FROM strategy_extreme_record")]
     db.executescript("""
-        CREATE TRIGGER reject_new_reminder BEFORE INSERT ON operation_reminder
+        CREATE TRIGGER reject_new_reminder BEFORE INSERT ON reminder_operation
         BEGIN SELECT RAISE(ABORT, 'reminder insert failed'); END;
     """)
     with pytest.raises(sqlite3.IntegrityError, match="reminder insert failed"):
         calculate(db, [40, 100, 65, 68])
     assert reminders(db) == original
-    assert [dict(row) for row in db.execute("SELECT * FROM extreme_record")] == original_events
+    assert [dict(row) for row in db.execute("SELECT * FROM strategy_extreme_record")] == original_events
     conn.rollback.assert_called_once()

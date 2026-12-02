@@ -10,9 +10,16 @@ from app.db.connection import get_connection
 
 
 TABLES = {
-    "stock", "trade_calendar", "daily_kline", "daily_kline_qfq", "watchlist",
-    "collect_progress", "strategy", "strategy_result", "extreme_record",
-    "app_user", "user_session", "operation_reminder", "v_latest_strategy_result",
+    "stock_info", "stock_daily_kline", "strategy_config", "strategy_extreme_record",
+    "user_account", "user_session", "reminder_operation",
+}
+STORAGE_COLUMNS = {
+    ("stock_info", "group_name"), ("stock_info", "remark"), ("stock_info", "sort_order"),
+    ("stock_info", "last_kline_date"), ("stock_info", "first_kline_date"), ("stock_info", "basic_synced"),
+    ("stock_info", "collect_status"), ("stock_info", "retry_count"), ("stock_info", "error_msg"),
+    ("stock_info", "collect_updated_at"),
+    ("stock_daily_kline", "qfq_open"), ("stock_daily_kline", "qfq_high"),
+    ("stock_daily_kline", "qfq_low"), ("stock_daily_kline", "qfq_close"),
 }
 
 
@@ -27,13 +34,22 @@ def initialize() -> dict:
             missing = TABLES - {row["name"] for row in cursor.fetchall()}
             if missing:
                 raise RuntimeError("缺少数据库表或视图：" + ", ".join(sorted(missing)))
-            cursor.execute("SELECT strategy_key FROM strategy WHERE strategy_key = %s", ("extreme_value",))
+            cursor.execute(
+                "SELECT table_name AS table_name, column_name AS column_name "
+                "FROM information_schema.columns WHERE table_schema = %s",
+                (settings.mysql_db,),
+            )
+            missing_columns = STORAGE_COLUMNS - {(row["table_name"], row["column_name"]) for row in cursor.fetchall()}
+            if missing_columns:
+                raise RuntimeError("数据库结构与当前初始化脚本不一致，缺少字段：" +
+                                   ", ".join(table + "." + column for table, column in sorted(missing_columns)))
+            cursor.execute("SELECT strategy_key FROM strategy_config WHERE strategy_key = %s", ("extreme_value",))
             if cursor.fetchone() is None:
                 raise RuntimeError("缺少 extreme_value 策略初始配置，请核对 schema.sql。")
-            cursor.execute("SELECT id FROM app_user LIMIT 1 FOR UPDATE")
+            cursor.execute("SELECT id FROM user_account LIMIT 1 FOR UPDATE")
             if cursor.fetchone() is not None:
                 cursor.execute(
-                    "SELECT id FROM app_user WHERE role = %s AND enabled = %s LIMIT 1",
+                    "SELECT id FROM user_account WHERE role = %s AND enabled = %s LIMIT 1",
                     ("operator", 1),
                 )
                 if cursor.fetchone() is None:
@@ -42,7 +58,7 @@ def initialize() -> dict:
                 return {"created": False}
             password = "1qaz2wsX"
             cursor.execute(
-                "INSERT INTO app_user (username, password_hash, role) VALUES (%s, %s, %s)",
+                "INSERT INTO user_account (username, password_hash, role) VALUES (%s, %s, %s)",
                 ("admin", hash_password(password), "operator"),
             )
         conn.commit()

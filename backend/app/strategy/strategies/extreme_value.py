@@ -109,7 +109,8 @@ def summarize_records(records: list[dict[str, Any]], first_date: str | None,
                 last_sell_date, last_rebuy_date = day, None
             elif kind == "rebuy":
                 if index is not None and index > 0:
-                    gain = (event["price"] / daily[index - 1][1] - 1) * 100
+                    previous_close = daily[index - 1][1]
+                    gain = (event["price"] / previous_close - 1) * 100 if previous_close > 0 else None
                 else:
                     saved_gain = re.search(r"涨幅 (\S+)%", raw_reason)
                     gain = float(saved_gain[1]) if saved_gain else None
@@ -126,7 +127,7 @@ def summarize_records(records: list[dict[str, Any]], first_date: str | None,
             end = bisect_left(low_dates, day)
             baseline = min(lows[first_low:end], key=lambda low: low["price"], default=None)
             high["reason"] = "—"
-            if baseline:
+            if baseline and baseline["price"] > 0:
                 gain = (high["price"] / baseline["price"] - 1) * 100
                 high["reason"] = f"涨幅 {gain:.2f}%（{baseline['price']:.2f}-{baseline['trade_date']}）"
             first_low = bisect_right(low_dates, day, lo=end)
@@ -135,7 +136,7 @@ def summarize_records(records: list[dict[str, Any]], first_date: str | None,
             preceding = bisect_right(high_dates, low["trade_date"])
             baseline = highs[preceding - 1] if preceding else period.get("cycle_start")
             low["reason"] = "—"
-            if baseline:
+            if baseline and baseline["price"] > 0:
                 drawdown = (1 - low["price"] / baseline["price"]) * 100
                 low["drawdown_percent"] = drawdown
                 low["reason"] = f"跌幅 {drawdown:.2f}%（{baseline['price']:.2f}-{baseline['trade_date']}）"
@@ -144,12 +145,70 @@ def summarize_records(records: list[dict[str, Any]], first_date: str | None,
                 continue
             end = low_dates[index_in_lows + 1] if index_in_lows + 1 < len(lows) else last_date
             subsequent = [(day, price) for day, price in daily[index:] if day <= (end or low["trade_date"])]
-            if subsequent:
+            if subsequent and low["price"] > 0:
                 _, rebound_price = max(subsequent, key=lambda row: row[1])
                 low["rebound_percent"] = (rebound_price / low["price"] - 1) * 100
     return {"first_date": first_date, "last_date": last_date,
             "completed_count": sum(p["status"] == "completed" for p in periods.values()),
             "periods": [periods[n] for n in reversed(ordered)], "records": records}
+
+
+def build_display_periods(summary: dict[str, Any], closes: list[dict[str, Any]],
+                          config: dict[str, Any]) -> list[dict[str, Any]]:
+    """在已保存的周期内重算前复权展示极值，保留策略信号日期。"""
+    params = parse_config(config)
+    prices = {str(row["trade_date"]): float(row["close"]) for row in closes}
+    display_records = []
+    next_id = -1
+    for period in summary["periods"]:
+        saved = [event for event in period["records"] if event["record_type"] not in {"high", "low"}]
+        if any(event["trade_date"] not in prices for event in saved):
+            return []
+        for event in saved:
+            price = prices[event["trade_date"]]
+            display_records.append({**event, "price": price, "close_price": price})
+        if period["status"] == "initial":
+            continue
+        region = [{"trade_date": day, "close": price} for day, price in prices.items()
+                  if period["start_date"] <= day and (not period["end_date"] or day < period["end_date"])]
+        extremes = ExtremeValueStrategy()._analyze_region(pd.DataFrame(region), {}, params, display_only=True)
+        for event in extremes["records"]:
+            if event["record_type"] in {"high", "low"}:
+                display_records.append({**event, "id": next_id, "cycle_no": period["number"]})
+                next_id -= 1
+
+    display = summarize_records(display_records, summary["first_date"], summary["last_date"], closes, closes)
+    initial = next((event for event in display["records"] if event["record_type"] == "initial_low"), None)
+    original = {event["id"]: event for event in summary["records"]}
+    for period in display["periods"]:
+        for event in period["records"]:
+            kind, day = event["record_type"], event["trade_date"]
+            price = event["price"]
+            if kind == "cycle_start" and period["number"] == 1 and initial:
+                source = original[event["id"]]["reason"]
+                multiple = re.search(r"上涨至 ([\d.]+)倍", source)
+                if multiple and initial["price"] > 0:
+                    factor = float(multiple[1])
+                    event["display_reason"] = (
+                        f"初始点 {initial['price']:.2f} × {factor:g} = {initial['price'] * factor:.2f}"
+                    )
+                else:
+                    event["display_reason"] = "初始上涨倍数参考价 —"
+            elif kind == "warning":
+                source = original[event["id"]]["reason"]
+                if source.startswith("跌破前期低点"):
+                    event["display_reason"] = trade_display_reason(source, prices)
+                else:
+                    drop = re.search(r"跌破([\d.]+)%警戒线", source)
+                    if drop:
+                        high = max((close for date, close in prices.items()
+                                    if period["start_date"] <= date <= day), default=0)
+                        if high > 0:
+                            event["display_reason"] = f"{drop[1]}% 警戒参考价 {high * (1 - float(drop[1]) / 100):.2f}"
+            elif kind == "cycle_reset" and period["high"] and period["high"]["price"] > 0:
+                high = period["high"]["price"]
+                event["display_reason"] = f"前复权回撤 {(1 - price / high) * 100:.2f}%，周期重置"
+    return display["periods"]
 
 
 def parse_config(config: dict[str, Any]) -> dict[str, float]:
@@ -237,7 +296,7 @@ class ExtremeValueStrategy:
         return result
 
     def _analyze_region(self, kline: pd.DataFrame, basic: dict[str, Any],
-                config: dict[str, Any] | None = None) -> dict[str, Any]:
+                config: dict[str, Any] | None = None, *, display_only: bool = False) -> dict[str, Any]:
         params = parse_config(config or {})
         code = str(basic.get("code", ""))
         records: list[dict[str, Any]] = []
@@ -250,7 +309,7 @@ class ExtremeValueStrategy:
         data = kline.copy()
         data["trade_date"] = pd.to_datetime(data["trade_date"], errors="coerce").dt.normalize()
         data["close"] = pd.to_numeric(data["close"], errors="coerce")
-        data = data[data["close"].map(lambda p: pd.notna(p) and isfinite(p) and p > 0)]
+        data = data[data["close"].map(lambda p: pd.notna(p) and isfinite(p) and (display_only or p > 0))]
         data = data.dropna(subset=["trade_date"]).sort_values("trade_date", kind="stable").drop_duplicates("trade_date")
         if data.empty:
             return result
@@ -263,7 +322,7 @@ class ExtremeValueStrategy:
         for i in range(1, len(prices)):
             if prices[i] > prices[peak]:
                 peak = i
-            if prices[i] <= prices[peak] * (1 - ratio) and (not peaks or peak != peaks[-1][0]):
+            if prices[peak] > 0 and prices[i] <= prices[peak] * (1 - ratio) and (not peaks or peak != peaks[-1][0]):
                 peaks.append((peak, dates[i]))
                 trigger_days.add(i)
         if not peaks or prices[peak] > prices[peaks[-1][0]]:
@@ -276,21 +335,17 @@ class ExtremeValueStrategy:
                 "is_latest_extreme": int(kind == "high"),
                 "reason": reason})
 
-        if peaks[0][0] > 0:
-            minimum = min(range(peaks[0][0]), key=prices.__getitem__)
-            add("low", minimum, 0, "本外层周期起点至首个主要高点的最低收盘价")
-            records[-1]["is_latest_extreme"] = 1
         for number, (start, confirmed) in enumerate(peaks, 1):
             end = peaks[number][0] if number < len(peaks) else len(prices) - 1
             add("high", start, number,
                 f"主要最高收盘价 {prices[start]:g}；" + (f"后续收盘回撤达到{params['interval_percent']:g}%确认" if confirmed else "本区域最高收盘价；突破前高后保留最终最高值"), confirmed)
             minimum = min(range(start, end + 1), key=prices.__getitem__)
-            falling, trough, rebound_high = True, start, start
+            falling, trough, rebound_high = False, start, start
             for i in range(start + 1, end + 1):
                 if falling:
                     if prices[i] < prices[trough]:
                         trough = i
-                    if prices[i] >= prices[trough] * (1 + ratio):
+                    if prices[trough] > 0 and prices[i] >= prices[trough] * (1 + ratio):
                         trigger_days.add(i)
                         add("low", trough, number,
                             f"最低收盘价 {prices[trough]:g}；后续收盘反弹达到{params['interval_percent']:g}%确认；区间基准 {prices[start]:g}",
@@ -303,11 +358,14 @@ class ExtremeValueStrategy:
                         trigger_days.add(i)
                         falling, trough = True, i
 
+            if minimum == start or prices[minimum] > prices[start] * (1 - ratio):
+                continue
             minimum_event = next((event for event in records
                                   if event["cycle_no"] == number and event["record_type"] == "low"
                                   and event["trade_date"] == dates[minimum]), None)
             if minimum_event is None:
-                add("low", minimum, number, "区间最低收盘价，按最低值规则保留，不要求反弹确认")
+                add("low", minimum, number,
+                    f"相对阶段高点回撤达到{params['interval_percent']:g}%；区间最低收盘价，不要求反弹确认")
                 minimum_event = records[-1]
             else:
                 minimum_event["reason"] += "；同时为区间最低收盘价"
@@ -316,11 +374,12 @@ class ExtremeValueStrategy:
         # 提示只依赖当日已知价格；事后区间归属不反向改变信号。
         highest = prices[0]
         warning_multiplier = 1 - params["warning_drop_percent"] / 100
-        rebuy_multiplier = 1 + Decimal(str(params["rebuy_rise_percent"])) / 100
+        rebuy_key = "rebuy_rise_percent_growth" if code.startswith(("sz300", "sz301", "sh688", "sh689")) else "rebuy_rise_percent"
+        rebuy_multiplier = 1 + Decimal(str(params[rebuy_key])) / 100
         lowest_since_sell: float | None = None
         rebuy_sell_floor: float | None = None
         high_at_rebuy = 0.0
-        for i in range(1, len(prices)):
+        for i in (() if display_only else range(1, len(prices))):
             close, previous_close = prices[i], prices[i - 1]
             if lowest_since_sell is not None:
                 lowest_since_sell = min(lowest_since_sell, close)
@@ -370,13 +429,13 @@ class ExtremeValueStrategy:
         conn = get_connection()
         try:
             with conn.cursor() as cursor:
-                cursor.execute("SELECT code FROM stock WHERE code = %s FOR UPDATE", (code,))
+                cursor.execute("SELECT code FROM stock_info WHERE code = %s FOR UPDATE", (code,))
                 if cursor.fetchone() is None:
                     raise ValueError(f"股票不存在: {code}")
-                cursor.execute("DELETE FROM extreme_record WHERE code = %s", (code,))
+                cursor.execute("DELETE FROM strategy_extreme_record WHERE code = %s", (code,))
                 if result["records"]:
                     cursor.executemany(
-                        """INSERT INTO extreme_record
+                        """INSERT INTO strategy_extreme_record
                            (code, trade_date, record_type, price, close_price, reason, cycle_no, is_latest_extreme)
                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
                         [(row["code"], row["trade_date"], row["record_type"], row["price"],

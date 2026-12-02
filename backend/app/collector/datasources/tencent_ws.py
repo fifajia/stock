@@ -105,7 +105,7 @@ class TencentWSDataSource(DataSource):
         return ""
 
     def get_stock_list(self) -> list[dict]:
-        """腾讯无公开的全市场列表接口，股票池由 watchlist 表驱动，此处返回空。"""
+        """腾讯无公开的全市场列表接口，股票池由 stock 表驱动，此处返回空。"""
         return []
 
     def get_basic_info(self, code: str) -> dict[str, Any]:
@@ -176,6 +176,7 @@ class TencentWSDataSource(DataSource):
                 "turnover_rate": _f(38),
                 # 手 -> 股
                 "volume": int(volume * 100) if volume is not None else 0,
+                "trade_date": f"{f[30][:4]}-{f[30][4:6]}-{f[30][6:8]}" if len(f[30]) >= 8 and f[30][:8].isdigit() else None,
                 # 总股本/流通股本(万股) = 市值(亿)*10000 / 现价
                 "total_share": round(total_mv * 10000 / price, 2) if (total_mv and price) else None,
                 "float_share": round(float_mv * 10000 / price, 2) if (float_mv and price) else None,

@@ -98,7 +98,7 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
     }
   }
 
-  function dateButton(date: string | null | undefined, reason: string, formatted = false) {
+  function dateButton(date: string | null | undefined, reason: string) {
     if (!date) return '—'
     return (
       <button
@@ -107,23 +107,10 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
         aria-label={`定位到 ${date} 的日 K 线`}
         onClick={(click) => {
           click.preventDefault()
-          onLocate({ trade_date: date, reason: formatted ? reason : displayReason(reason) })
+          onLocate({ trade_date: date, reason })
         }}
       >{date}</button>
     )
-  }
-
-  function displayReason(reason: string) {
-    if (priceLabel === '后复权') return reason
-    const initial = result?.records.find((event) => event.record_type === 'initial_low')
-    const initialPrice = initial ? displayPrice(initial.trade_date, initial.price) : NaN
-    reason = reason.replace(/初始点 [\d.]+/g, `初始点 ${Number.isFinite(initialPrice) ? initialPrice.toFixed(2) : '—'}`)
-    // 无日期的历史后复权点位不作为前复权价格展示。
-    reason = reason.replace(/跌破前期低点（[\d.]+）/g, '跌破前期低点')
-    return reason.replace(/([\d.]+)-(\d{4}-\d{2}-\d{2})/g, (_, value, day) => {
-      const price = displayPrice(day, Number(value))
-      return `${Number.isFinite(price) ? price.toFixed(2) : '—'}-${day}`
-    })
   }
 
   function eventsTable(events: EventRow[], periodNumber?: number) {
@@ -156,7 +143,7 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
                   aria-current={selected || undefined}
                   className={selected ? 'border-t border-indigo-200 bg-indigo-100' : 'border-t border-slate-100'}
                 >
-                  <td className="break-words px-1 py-2">{dateButton(event.trade_date, event.display_reason ?? event.reason, event.display_reason !== undefined)}</td>
+                  <td className="break-words px-1 py-2">{dateButton(event.trade_date, event.display_reason ?? event.reason)}</td>
                   <td className="break-words px-1 py-2" style={{ color }}>
                     {signal ? (
                       <span className="inline-flex items-center gap-1 whitespace-nowrap">
@@ -170,7 +157,7 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
                     {event.is_cycle_minimum && <div className="text-[11px]">周期最低</div>}
                   </td>
                   <td className="break-words px-1 py-2">{event.price != null && Number.isFinite(displayPrice(event.trade_date, event.price)) ? displayPrice(event.trade_date, event.price).toFixed(2) : '—'}</td>
-                  <td className="whitespace-pre-line break-words px-1 py-2 leading-relaxed">{event.display_reason ?? displayReason(event.reason)}</td>
+                  <td className="whitespace-pre-line break-words px-1 py-2 leading-relaxed">{event.display_reason ?? event.reason}</td>
                 </tr>
               )
             })}
@@ -180,12 +167,12 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
     )
   }
 
-  const firstCycleStart = result?.periods.find((period) => period.number === 1)?.cycle_start
+  const firstCycleStart = result?.display_periods.find((period) => period.number === 1)?.cycle_start
   const lastDate = result?.last_date
   const asOfEvent: EventRow | null = lastDate ? {
     trade_date: lastDate,
     record_type: 'cycle_as_of',
-    price: result?.last_close ?? undefined,
+    price: displayPrice(lastDate, NaN),
     reason: '—',
   } : null
 
@@ -200,19 +187,21 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
       {error && <div role="alert" className="mt-3 text-rose-600">{error}</div>}
       {loading && <p className="mt-3 text-slate-400">读取策略结果中…</p>}
       {result && <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-        <p className="my-2 text-xs text-slate-500">策略使用后复权收盘价计算，百分比为后复权口径；价格展示为{priceLabel}。</p>
+        <p className="my-2 text-xs text-slate-500">高低点、价格和参考阈值按{priceLabel}展示，周期和买卖信号按后复权判定。</p>
         <p className="my-3 text-xs text-slate-500">行情范围：{result.first_date ?? '—'} ～ {result.last_date ?? '—'} · 已完成 {result.completed_count} 个完整周期 · 上次计算：{result.calculated_at?.replace('T', ' ') ?? '尚未计算'}</p>
-        {result.periods.length === 0 ? <>
-          <p className="py-3 text-slate-400">暂无有效策略事件</p>
+        {result.display_periods.length === 0 ? <>
+          <p className="py-3 text-slate-400">{result.periods.length ? '前复权行情不完整，请更新数据' : '暂无有效策略事件'}</p>
           {asOfEvent && eventsTable([asOfEvent])}
         </> : <>
           <div className="space-y-2">
-            {result.periods.slice().sort((a, b) => b.start_date.localeCompare(a.start_date)).map((period) => {
+            {result.display_periods.slice().sort((a, b) => b.start_date.localeCompare(a.start_date)).map((period) => {
               const initial = period.status === 'initial'
               const startDate = initial ? period.low?.trade_date ?? period.start_date : period.start_date
               const endDate = period.end_date ?? lastDate
-              const startReason = (initial ? period.low : period.cycle_start)?.reason ?? '周期起始点'
-              let endReason = (initial ? firstCycleStart : period.cycle_reset)?.reason ?? '—'
+              const startEvent = initial ? period.low : period.cycle_start
+              const endEvent = initial ? firstCycleStart : period.cycle_reset
+              const startReason = startEvent?.display_reason ?? startEvent?.reason ?? '周期起始点'
+              let endReason = endEvent?.display_reason ?? endEvent?.reason ?? '—'
               const events: EventRow[] = [...period.records]
               if (initial && firstCycleStart) {
                 events.push(firstCycleStart)
@@ -221,9 +210,9 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
               if (!period.end_date && asOfEvent) {
                 const baseline = events.find((event) => event.trade_date < asOfEvent.trade_date &&
                   (event.record_type === 'high' || event.record_type === 'low' || event.record_type === 'initial_low'))
-                if (baseline?.price && asOfEvent.price != null) {
+                if (baseline?.price && baseline.price > 0 && Number.isFinite(asOfEvent.price)) {
                   const fromHigh = baseline.record_type === 'high'
-                  const change = (asOfEvent.price / baseline.price - 1) * 100
+                  const change = ((asOfEvent.price ?? 0) / baseline.price - 1) * 100
                   endReason = `${fromHigh ? '跌幅' : '涨幅'} ${(fromHigh ? -change : change).toFixed(2)}%（${baseline.price.toFixed(2)}-${baseline.trade_date}）`
                 }
                 events.unshift({ ...asOfEvent, reason: endReason })

@@ -27,24 +27,24 @@ def main() -> None:
     conn = get_connection()
     try:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT id FROM app_user WHERE username = %s FOR UPDATE", (args.username,))
+            cursor.execute("SELECT id FROM user_account WHERE username = %s FOR UPDATE", (args.username,))
             user = cursor.fetchone()
             if args.command == "create":
                 if user:
                     parser.error("用户已存在")
                 cursor.execute(
-                    "INSERT INTO app_user (username, password_hash, role) VALUES (%s, %s, %s)",
+                    "INSERT INTO user_account (username, password_hash, role) VALUES (%s, %s, %s)",
                     (args.username, password_hash, args.role),
                 )
             else:
                 if not user:
                     parser.error("用户不存在")
                 if args.command == "password":
-                    cursor.execute("UPDATE app_user SET password_hash = %s, failed_attempts = 0, locked_until = NULL WHERE id = %s", (password_hash, user["id"]))
+                    cursor.execute("UPDATE user_account SET password_hash = %s, failed_attempts = 0, locked_until = NULL WHERE id = %s", (password_hash, user["id"]))
                 elif args.command == "role":
-                    cursor.execute("UPDATE app_user SET role = %s WHERE id = %s", (args.role, user["id"]))
+                    cursor.execute("UPDATE user_account SET role = %s WHERE id = %s", (args.role, user["id"]))
                 else:
-                    cursor.execute("UPDATE app_user SET enabled = %s, failed_attempts = 0, locked_until = NULL WHERE id = %s", (int(args.command == "enable"), user["id"]))
+                    cursor.execute("UPDATE user_account SET enabled = %s, failed_attempts = 0, locked_until = NULL WHERE id = %s", (int(args.command == "enable"), user["id"]))
                 cursor.execute("DELETE FROM user_session WHERE user_id = %s", (user["id"],))
         conn.commit()
     finally:
