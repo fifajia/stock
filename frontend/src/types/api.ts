@@ -23,14 +23,16 @@ export interface WatchlistItem {
   market?: string
   first_kline_date?: string | null
   last_kline_date?: string | null
-  /** 本地最新有效日线收盘价（后复权） */
+  /** 本地最新有效日线收盘价（前复权） */
   last_close: number | null
-  /** 日期最近的已保存策略高点价格（后复权） */
+  /** 最新计算起点以来的最高价（前复权） */
   latest_high_price: number | null
   /** (最近高点 - 最新收盘价) / 最近高点 × 100 */
   drawdown_percent: number | null
   display_last_close: number | null
   display_high_price: number | null
+  strategy_return_percent: number | null
+  hold_return_percent: number | null
   basic_synced?: number
   /** 采集状态: pending / running / success / failed；无记录=未采集 */
   collect_status?: string | null
@@ -77,7 +79,7 @@ export interface ResyncResult {
 export interface SyncLatestItem {
   code: string
   name?: string
-  /** 该股同步起点 = 其最近更新日期（last_kline_date）；从未采集则 2019-01-01 */
+  /** 该股同步起点 = 其最近更新日期（last_kline_date）；从未采集则 2009-01-01 */
   start: string
   rows: number
   first_kline_date?: string | null
@@ -159,12 +161,23 @@ export interface ExtremeEvent {
   rebound_percent: number | null
   is_cycle_maximum: boolean
   is_cycle_minimum: boolean
+  execution_date?: string | null
+  execution_price?: number | null
+  trade_no?: number | null
+  trade_qty?: number | null
+  trade_amount?: number | null
+  position_qty_after?: number | null
+  cash_after?: number | null
+  realized_pnl?: number | null
 }
 
 export interface ExtremePeriod {
+  high_active: boolean
+  origin: ExtremeEvent | null
+  current_drawdown_percent: number | null
   records: ExtremeEvent[]
   number: number
-  status: 'initial' | 'current' | 'completed'
+  status: 'current' | 'completed'
   start_date: string
   end_date: string | null
   high: ExtremeEvent | null
@@ -184,6 +197,17 @@ export interface ExtremeResult {
   last_date: string | null
   last_close: number | null
   completed_count: number
+  trade_summary: {
+    initial_amount: number
+    buy_count: number
+    sell_count: number
+    win_rate: number | null
+    realized_pnl: number
+    position_qty: number
+    cash: number
+    total_assets: number | null
+    total_pnl: number | null
+  } | null
   periods: ExtremePeriod[]
   display_periods: ExtremePeriod[]
   records: ExtremeEvent[]

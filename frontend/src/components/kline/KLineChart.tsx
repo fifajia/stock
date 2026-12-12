@@ -55,11 +55,12 @@ registerOverlay({
 })
 
 const EXTREME_LEVELS_INDICATOR = 'extremeLevels'
-type ExtremeLevels = { high: number; threshold: number }
+type ExtremeLevels = { high: number; threshold: number; resetThreshold: number; resetPercent: number }
 
 const extremeLevelLines = [
   { key: 'high', label: '高点线', color: UP_COLOR },
   { key: 'threshold', label: '警戒线', color: '#d97706' },
+  { key: 'resetThreshold', label: '结束线', color: '#7c3aed' },
 ] as const
 
 registerIndicator<Partial<ExtremeLevels>>({
@@ -94,7 +95,7 @@ registerIndicator<Partial<ExtremeLevels>>({
         ctx.lineTo(right, y)
         ctx.stroke()
         ctx.globalAlpha = 0.8
-        const label = line.label + ' ' + fmtPrice(price)
+        const label = (line.key === 'resetThreshold' ? levels?.resetPercent + '%' : '') + line.label + ' ' + fmtPrice(price)
         if (right - left > ctx.measureText(label).width + 8) ctx.fillText(label, left + 4, y - 4)
       }
       start = end
@@ -114,7 +115,7 @@ registerOverlay({
   createPointFigures: ({ coordinates, bounding, overlay }) => {
     if (!coordinates.length) return []
     const position = coordinates[0]
-    const { color, lane, above, priceLabel, signal } = overlay.extendData
+    const { color, lane, above, priceLabel, signal, triangle, hollow } = overlay.extendData
     const offset = 14 * (lane + 1)
     const y = Math.max(7, Math.min(position.y + (above ? -offset : offset), bounding.height - 7))
     if (signal) {
@@ -124,7 +125,13 @@ registerOverlay({
         styles: { color: '#ffffff', size: 11, weight: 'bold', paddingLeft: 3, paddingRight: 3, borderRadius: 3, backgroundColor: color },
       }]
     }
-    const dot = { type: 'circle', attrs: { x: position.x, y, r: 5 }, styles: { style: 'fill', color } }
+    const dot = triangle ? {
+      type: 'polygon',
+      attrs: { coordinates: [{ x: position.x, y: y - 6 }, { x: position.x - 6, y: y + 5 }, { x: position.x + 6, y: y + 5 }] },
+      styles: { style: 'fill', color },
+    } : { type: 'circle', attrs: { x: position.x, y, r: 5 }, styles: {
+      style: hollow ? 'stroke' : 'fill', color, borderColor: color, borderSize: 2,
+    } }
     if (!priceLabel || position.x < 0 || position.x > bounding.width) return [dot]
 
     const labelOnLeft = position.x + priceLabel.length * 7 + 10 > bounding.width
@@ -203,6 +210,7 @@ interface Props {
   extreme?: ExtremeResult | null
   onEventClick?: (event: ExtremeEvent) => void
   warningDropPercent?: number
+  resetDropPercent?: number
   displayPrice: (day: string, price: number) => number
   priceLabel: string
   focusEvent?: { trade_date: string; reason: string } | null
@@ -216,6 +224,7 @@ export default function KLineChart({
   extreme = null,
   onEventClick,
   warningDropPercent,
+  resetDropPercent,
   displayPrice,
   priceLabel,
   focusEvent = null,
@@ -293,8 +302,33 @@ export default function KLineChart({
     const upperLanes = new Map<number, number>()
     const lowerLanes = new Map<number, number>()
     const boundaryTimestamps = new Set<number>()
+    const drawEvent = (event: ExtremeEvent, text: string, label: string) => {
+      const eventTimestamp = timestamp(event.trade_date)
+      const bar = data.find((item) => item.timestamp === eventTimestamp)!
+      const isHigh = event.record_type === 'high' || event.record_type === 'cycle_high'
+      const triangle = event.record_type === 'high_start'
+      const hollow = (event.record_type === 'high' && !event.is_cycle_maximum) || (event.record_type === 'low' && !event.is_cycle_minimum)
+      const signal = TRADE_SIGNAL_MARKS[event.record_type]?.letter
+      const above = isHigh || triangle || signal !== undefined
+      const lanes = above ? upperLanes : lowerLanes
+      const lane = lanes.get(eventTimestamp) ?? 0
+      lanes.set(eventTimestamp, lane + 1)
+      const pointPriceLabel = isHigh || event.record_type === 'low' ? fmtPrice(displayPrice(event.trade_date, event.price)) : undefined
+      const color = event.record_type === 'high' ? UP_COLOR : event.record_type === 'low' ? DOWN_COLOR : EXTREME_EVENT_COLORS[event.record_type]
+      chart.createOverlay({ name: 'extremePoint', groupId: 'extreme', lock: true,
+        points: [{ timestamp: eventTimestamp, value: above ? bar.high : bar.low }],
+        extendData: { color, lane, above, priceLabel: pointPriceLabel, signal, triangle, hollow },
+        onMouseEnter: () => setMarkerCursor(true),
+        onMouseLeave: () => setMarkerCursor(false),
+        onClick: () => {
+          setEventDetail(`${label} · ${text} · ${event.trade_date} · ${priceLabel} ${fmtPrice(displayPrice(event.trade_date, event.price))}`)
+          onEventClick?.(event)
+          return true
+        },
+      }, 'candle_pane')
+    }
     for (const period of [...extreme.display_periods].reverse()) {
-      const label = period.status === 'initial' ? '初始观察' : `${period.status === 'current' ? '当前' : ''}周期 ${period.number}`
+      const label = `${period.status === 'current' ? '当前' : ''}周期 ${period.number}`
       const boundaryTimestamp = timestamp(period.start_date)
       chart.createOverlay({
         name: 'extremePeriodLabel', groupId: 'extreme', lock: true,
@@ -304,43 +338,28 @@ export default function KLineChart({
         ],
         extendData: { label },
       }, 'candle_pane')
-      if (period.status !== 'initial' && !boundaryTimestamps.has(boundaryTimestamp)) {
-        boundaryTimestamps.add(boundaryTimestamp)
-        chart.createOverlay({
-          name: 'extremePeriodBoundary', groupId: 'extreme', lock: true, zLevel: -10,
-          points: [{ timestamp: boundaryTimestamp }],
-        }, 'candle_pane')
+      for (const boundary of [period.start_date, period.end_date]) {
+        if (!boundary) continue
+        const value = timestamp(boundary)
+        if (!boundaryTimestamps.has(value)) {
+          boundaryTimestamps.add(value)
+          chart.createOverlay({
+            name: 'extremePeriodBoundary', groupId: 'extreme', lock: true, zLevel: -10,
+            points: [{ timestamp: value }],
+          }, 'candle_pane')
+        }
       }
       for (const [event, text] of [
         ...period.highs.map((event) => [event, event.is_cycle_maximum ? '周期最高' : '阶段高点'] as const),
-        ...period.records.filter((event) => ['initial_low', 'cycle_start', 'cycle_reset'].includes(event.record_type)).map((event) => [event, event.record_type === 'initial_low' ? '初始起算' : event.record_type === 'cycle_start' ? '周期起点' : TRADE_SIGNAL_MARKS.cycle_reset!.label] as const),
+        ...period.records.filter((event) => ['cycle_start', 'high_start', 'cycle_high', 'cycle_reset'].includes(event.record_type)).map((event) => [event, event.record_type === 'cycle_start' ? '周期起点' : event.record_type === 'high_start' ? '确认高点' : event.record_type === 'cycle_high' ? '最终高点' : '75%结束'] as const),
         ...period.lows.map((event) => [event, event.is_cycle_minimum ? '周期最低' : '阶段低点'] as const),
-        ...period.warnings.map((event) => [event, TRADE_SIGNAL_MARKS.warning!.label] as const),
-        ...period.rebuys.map((event) => [event, TRADE_SIGNAL_MARKS.rebuy!.label] as const),
       ] as const) {
-        if (!event) continue
-        const eventTimestamp = timestamp(event.trade_date)
-        const bar = data.find((item) => item.timestamp === eventTimestamp)!
-        const isHigh = event.record_type === 'high'
-        const signal = TRADE_SIGNAL_MARKS[event.record_type]?.letter
-        const above = isHigh || signal !== undefined
-        const lanes = above ? upperLanes : lowerLanes
-        const lane = lanes.get(eventTimestamp) ?? 0
-        lanes.set(eventTimestamp, lane + 1)
-        const pointPriceLabel = isHigh || event.record_type === 'low' ? fmtPrice(displayPrice(event.trade_date, event.price)) : undefined
-        const color = EXTREME_EVENT_COLORS[event.record_type]
-        chart.createOverlay({ name: 'extremePoint', groupId: 'extreme', lock: true,
-          points: [{ timestamp: eventTimestamp, value: above ? bar.high : bar.low }],
-          extendData: { color, lane, above, priceLabel: pointPriceLabel, signal },
-          onMouseEnter: () => setMarkerCursor(true),
-          onMouseLeave: () => setMarkerCursor(false),
-          onClick: () => {
-            setEventDetail(`${label} · ${text} · ${event.trade_date} · ${priceLabel} ${fmtPrice(displayPrice(event.trade_date, event.price))}`)
-            onEventClick?.(event)
-            return true
-          },
-        }, 'candle_pane')
+        drawEvent(event, text, label)
       }
+    }
+    for (const event of extreme.records) {
+      const signal = TRADE_SIGNAL_MARKS[event.record_type]
+      if (signal) drawEvent(event, signal.label, '交易信号')
     }
     return () => {
       setMarkerCursor(false)
@@ -351,21 +370,34 @@ export default function KLineChart({
   useEffect(() => {
     if (!chart || !extreme || !data.length || warningDropPercent === undefined) return
     const changes: [number, Partial<ExtremeLevels>][] = []
-    const multiplier = 1 - warningDropPercent / 100
+    const ratio = warningDropPercent / 100
+    const resetRatio = (resetDropPercent ?? 75) / 100
     for (const period of [...extreme.display_periods].reverse()) {
-      if (period.status === 'initial') continue
       const start = eventTime(period.start_date)
       const end = period.end_date ? eventTime(period.end_date) : Infinity
+      const origin = period.cycle_start?.price
+      if (origin === undefined) continue
+      const activations = new Set(period.records.filter((event) => event.record_type === 'high_start')
+        .map((event) => eventTime(event.trade_date)))
+      let active = false
       let high = 0
       for (const bar of dailyBars) {
         if (bar.timestamp < start) continue
-        if (bar.timestamp >= end) break
-        if (bar.close > high) {
-          high = bar.close
-          changes.push([bar.timestamp, { high, threshold: high * multiplier }])
+        if (bar.timestamp > end) break
+        const previousHigh = high
+        high = Math.max(high, bar.high)
+        const activatedToday = activations.has(bar.timestamp)
+        if (activatedToday) active = true
+        if (active && (activatedToday || high > previousHigh)) {
+          changes.push([bar.timestamp, {
+            high,
+            threshold: high - (high - origin) * ratio,
+            resetThreshold: high - (high - origin) * resetRatio,
+            resetPercent: resetRatio * 100,
+          }])
         }
       }
-      if (Number.isFinite(end)) changes.push([end, {}])
+      if (Number.isFinite(end)) changes.push([end + 1, {}])
     }
     if (!changes.length) return
 
@@ -380,7 +412,7 @@ export default function KLineChart({
     })
     chart.createIndicator({ name: EXTREME_LEVELS_INDICATOR, extendData: values }, true, { id: 'candle_pane' })
     return () => { chart.removeIndicator('candle_pane', EXTREME_LEVELS_INDICATOR) }
-  }, [chart, data, dailyBars, extreme, warningDropPercent])
+  }, [chart, data, dailyBars, extreme, warningDropPercent, resetDropPercent])
 
   useEffect(() => {
     if (!chart || !focusEvent || !data.length) return

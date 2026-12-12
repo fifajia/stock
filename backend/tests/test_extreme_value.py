@@ -1,394 +1,454 @@
-"""收盘大区间、确认时间、因果提示及保存事务回归测试。"""
-import unittest
+"""历史回测：区间回撤、逐位进位、周期重置与再买入。"""
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import pytest
 
 from app.api.strategy import get_extreme_results
-from app.strategy.strategies.extreme_value import ExtremeValueStrategy, build_display_periods, parse_config, summarize_records
+from app.api.watchlist import list_watchlist
+from app.strategy.strategies.extreme_value import (
+    ExtremeValueStrategy, _add_executions, build_display_periods, parse_config, progressive_round,
+    range_drawdown, summarize_records,
+)
 
 
-def history(prices):
-    return pd.DataFrame({"trade_date": pd.date_range("2020-01-01", periods=len(prices)), "close": prices})
+def history(prices, highs=None, lows=None, start="2009-01-05"):
+    return pd.DataFrame({"trade_date": pd.bdate_range(start, periods=len(prices)), "open": prices,
+                         "close": prices, "high": highs or prices, "low": lows or prices})
 
 
-def analyze(prices, config=None):
-    return ExtremeValueStrategy()._analyze_region(history(prices), {"code": "sz399006"}, config)["records"]
+def formal_history(prices, **kwargs):
+    data = history(prices, **kwargs)
+    return data
 
 
-def summary(records):
-    return summarize_records(records, "2020-01-01", "2020-12-31",
-                             [{"trade_date": e["trade_date"], "close": e["price"]} for e in records])
+def analyze(prices, config=None, code="sh600000", **kwargs):
+    return ExtremeValueStrategy().analyze(formal_history(prices, **kwargs), {"code": code}, config)["records"]
 
 
-class ExtremeValueTests(unittest.TestCase):
-    def test_rebuy_threshold_depends_on_stock_board(self):
-        strategy = ExtremeValueStrategy()
-        for code in ("sh600000", "sh601001", "sh603236", "sh605001", "sz000001", "sz001001", "sz002001", "sz003001",
-                     "sz300001", "sz301001", "sh688001", "sh689009", "sz399006", "bj430047"):
-            expected = [70] if code.startswith(("sz30", "sh68")) else [63]
-            for for_storage in (False, True):
-                with self.subTest(code=code, for_storage=for_storage):
-                    result = strategy.analyze(history([40, 100, 65, 60, 63, 70]), {"code": code}, for_storage=for_storage)
-                    self.assertEqual([event["price"] for event in result["records"] if event["record_type"] == "rebuy"], expected)
+def cycle_entries(events):
+    return [e for e in events if e["record_type"] == "rebuy" and e["reason"] == "初始时间点买入"]
 
-    def test_board_rebuy_thresholds_are_independent_and_strict(self):
-        strategy = ExtremeValueStrategy()
-        for config, thresholds in (({}, (4.5, 9)),
-                                   ({"rebuy_rise_percent": 6, "rebuy_rise_percent_growth": 12}, (6, 12))):
-            for code, threshold in zip(("sh600000", "sz300001", "sz301001", "sh688001", "sh689009"),
-                                       (thresholds[0], *([thresholds[1]] * 4))):
-                boundary = 50 + threshold / 2
-                for close, expected in ((boundary - 0.0001, False), (boundary, False), (boundary + 0.0001, True)):
-                    with self.subTest(code=code, threshold=threshold, close=close):
-                        result = strategy.analyze(history([40, 100, 65, 50, close]), {"code": code}, config)
-                        self.assertEqual(any(event["record_type"] == "rebuy" for event in result["records"]), expected)
 
-    def test_board_rebuy_config_defaults_and_validation(self):
-        self.assertEqual(parse_config({})["rebuy_rise_percent"], 4.5)
-        self.assertEqual(parse_config({})["rebuy_rise_percent_growth"], 9)
-        for key in ("rebuy_rise_percent", "rebuy_rise_percent_growth"):
-            for value in (0, -1, True, None, "9", float("nan"), float("inf")):
-                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                    parse_config({key: value})
 
-    def test_major_highs_confirm_at_boundary_and_keep_first_equal(self):
-        events = analyze([100, 100, 75, 110, 120, 90])
-        highs = [e for e in events if e["record_type"] == "high"]
-        self.assertEqual([(e["price"], e["trade_date"]) for e in highs],
-                         [(100, "2020-01-01"), (120, "2020-01-05")])
-        periods = summary(events)["periods"]
-        self.assertEqual(len(periods), 1)
-        self.assertEqual(periods[0]["status"], "current")
-        self.assertEqual(periods[0]["high"]["price"], 120)
-        self.assertEqual([e["price"] for e in periods[0]["highs"]], [100,120])
+def after_entry(events):
+    entries = cycle_entries(events)
+    return [e for e in events if e not in entries]
 
-    def test_smaller_rebounds_do_not_create_major_highs(self):
-        events = analyze([100, 75, 95, 70, 90, 65])
-        self.assertEqual([e["price"] for e in events if e["record_type"] == "high"], [100])
 
-    def test_current_endpoint_without_drawdown_is_provisional(self):
-        events = analyze([100, 75, 125, 130])
-        periods = summary(events)["periods"]
-        self.assertEqual(periods[0]["high"]["record_type"], "high")
-        self.assertNotIn("confirmed_date", periods[0]["high"])
-        self.assertEqual(len(periods), 1)
-        self.assertEqual(summary(events)["completed_count"], 0)
+def trades(events):
+    return [(event["record_type"], event["price"]) for event in after_entry(events)
+            if event["record_type"] in {"warning", "rebuy", "cycle_reset"}]
 
-    def test_multiple_lows_and_drawdown_use_interval_start(self):
-        events = analyze([100, 70, 90, 60, 80, 59, 75, 110, 82.5])
-        period = summary(events)["periods"][-1]
-        self.assertEqual([e["price"] for e in period["lows"]], [70, 60, 59, 82.5])
-        self.assertEqual([round(e["drawdown_percent"], 2) for e in period["lows"]], [30, 40, 41, 25])
-        self.assertEqual(period["low"]["price"], 59)
-        self.assertNotIn("max_drawdown", period)
 
-    def test_small_pullback_does_not_create_extra_low(self):
-        events = analyze([100, 70, 90, 85, 110, 82.5])
-        self.assertEqual([e["price"] for e in events if e["record_type"] == "low"], [70,82.5])
+def test_stage_percentages_use_origin_then_stage_low_and_high():
+    events = [{"cycle_no": 1, "record_type": kind, "trade_date": f"2020-01-{day:02d}",
+               "price": price, "reason": ""}
+              for day, kind, price in [(1, "cycle_start", 40), (2, "low", 35),
+                                        (3, "high_start", 100), (3, "high", 100), (4, "low", 60),
+                                            (5, "high", 120), (6, "cycle_reset", 50)]]
+    result = summarize_records(events, "2020-01-01", "2020-01-05")
+    period = result["periods"][0]
+    assert period["lows"][0]["reason"] == "—"
+    assert period["lows"][0]["drawdown_percent"] is None
+    assert period["highs"][0]["reason"] == "涨幅 185.71%（35.00-2020-01-02）"
+    assert period["lows"][1]["reason"] == "跌幅 40.00%（100.00-2020-01-03）"
+    assert period["highs"][1]["reason"] == "涨幅 100.00%（60.00-2020-01-04）"
 
-    def test_interval_minimum_is_low_without_rebound(self):
-        events = analyze([100, 75, 70, 80])
-        period = summary(events)["periods"][0]
-        self.assertEqual([e["price"] for e in period["lows"]], [70])
-        self.assertTrue(period["lows"][0]["is_cycle_minimum"])
-        self.assertFalse(any(e["record_type"] == "minimum" for e in events))
-        self.assertEqual(period["low"]["price"], 70)
 
-    def test_no_low_without_required_drawdown(self):
-        for prices in ([100], [100, 100, 100], [100, 110, 120], [100, 99],
-                       [100, 75.01, 80], [100, 95, 120], [100, 75, 130]):
-            with self.subTest(prices=prices):
-                events = analyze(prices)
-                high_days = {event["trade_date"] for event in events if event["record_type"] == "high"}
-                lows = [event for event in events if event["record_type"] == "low"]
-                self.assertTrue(all(event["trade_date"] not in high_days for event in lows))
-                if prices == [100, 75, 130]:
-                    self.assertEqual([event["price"] for event in lows], [75])
-                else:
-                    self.assertEqual(lows, [])
-                    self.assertIsNone(summary(events)["periods"][0]["low"])
+def test_first_stage_high_uses_origin_low_for_gain():
+    events = [{"cycle_no": 1, "record_type": kind, "trade_date": f"2020-01-{day:02d}",
+               "price": price, "reason": ""}
+              for day, kind, price in [(1, "cycle_start", 40), (2, "high_start", 100), (2, "high", 100),
+                                            (3, "cycle_reset", 50)]]
+    period = summarize_records(events, "2020-01-01", "2020-01-02")["periods"][0]
+    assert period["highs"][0]["reason"] == "涨幅 150.00%（40.00-2020-01-01）"
 
-    def test_low_requires_drawdown_before_rebound_confirmation(self):
-        events = analyze([100, 95, 119, 89.25, 111.5625])
-        lows = [event for event in events if event["record_type"] == "low"]
-        self.assertEqual([event["price"] for event in lows], [89.25])
-        self.assertIn("后续收盘反弹达到25%确认", lows[0]["reason"])
 
-    def test_low_threshold_uses_config_and_includes_boundary(self):
-        for threshold, floor in ((25, 75), (40, 60)):
-            for price, expected in ((floor, [floor]), (floor + 0.01, [])):
-                with self.subTest(threshold=threshold, price=price):
-                    events = analyze([100, price], {"interval_percent": threshold})
-                    self.assertEqual([event["price"] for event in events if event["record_type"] == "low"], expected)
+@pytest.mark.parametrize("value,places,expected", [
+    ("75.45", 0, "76"), ("75.44444", 0, "75"), ("75.44445", 0, "76"),
+    ("40.44", 0, "40"), ("40.4445", 0, "41"), ("40.5", 0, "41"),
+    ("2.194", 2, "2.19"), ("2.19445", 2, "2.20"), ("40", 0, "40"),
+])
+def test_progressive_round(value, places, expected):
+    assert progressive_round(value, places) == Decimal(expected)
 
-    def test_next_low_requires_new_drawdown_and_can_be_higher(self):
-        events = analyze([100, 70, 99, 74.26, 93, 74.25, 92.8125])
-        lows = [event for event in events if event["record_type"] == "low"]
-        self.assertEqual([(event["trade_date"], event["price"]) for event in lows],
-                         [("2020-01-02", 70), ("2020-01-06", 74.25)])
 
-    def test_latest_high_has_no_low_in_storage_or_display(self):
-        data = pd.DataFrame({"trade_date": ["2024-02-02", "2026-10-21", "2026-10-30",
-                                           "2026-11-30", "2026-12-01"],
-                             "close": [22.34, 83.72, 60.30, 94.22, 94.50]})
-        strategy = ExtremeValueStrategy()
-        saved = strategy.analyze(data, {"code": "sh603236"}, {"initial_high_multiple": 2}, for_storage=True)
-        for event_id, event in enumerate(saved["records"], 1):
-            event["id"] = event_id
-        closes = data.to_dict("records")
-        result = summarize_records(saved["records"], "2024-02-02", "2026-12-01", closes)
-        display = build_display_periods(result, closes, {"initial_high_multiple": 2})
-        for records, last_high_day in ((saved["records"], "2026-11-30"),
-                                       (display[0]["records"], "2026-12-01")):
-            with self.subTest(last_high_day=last_high_day):
-                self.assertEqual([event["trade_date"] for event in records if event["record_type"] == "high"][-1], last_high_day)
-                self.assertEqual([(event["trade_date"], event["price"]) for event in records if event["record_type"] == "low"],
-                                 [("2026-10-30", 60.30)])
+def test_config_defaults_and_validation():
+    assert parse_config({})["warning_drop_percent"] == 40
+    assert parse_config({})["cycle_reset_drop_percent"] == 75
+    for key in ("warning_drop_percent", "cycle_reset_drop_percent", "rebuy_rise_percent_growth"):
+        for value in (0, -1, True, "9", float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                parse_config({key: value})
 
-    def test_ohlc_wicks_do_not_affect_close_calculation(self):
-        data = history([100, 75, 110, 82.5])
-        expected = ExtremeValueStrategy()._analyze_region(data, {"code": "sz399006"})
-        data["high"] = 100000
-        data["low"] = 0
-        self.assertEqual(ExtremeValueStrategy()._analyze_region(data, {"code": "sz399006"}), expected)
 
-    def test_warning_is_independent_of_confirmation_and_uses_closing_high(self):
-        events = analyze([100, 75, 65, 64, 70, 65])
-        warnings = [e for e in events if e["record_type"] == "warning"]
-        self.assertEqual([e["trade_date"] for e in warnings], ["2020-01-03"])
-        self.assertTrue(all("基准最高收盘价 100" in e["reason"] for e in warnings))
-        self.assertEqual([e["price"] for e in events if e["record_type"] == "rebuy"], [70])
-        other = analyze([100, 75, 65, 64, 70, 65], {"interval_percent": 40})
-        self.assertEqual([(e["trade_date"],e["price"]) for e in warnings],
-                         [(e["trade_date"],e["price"]) for e in other if e["record_type"] == "warning"])
+def test_range_uses_origin_and_handles_flat_range():
+    assert range_drawdown(100, 76, 40) == 40
+    assert range_drawdown(100, 100, 40) == 0
+    assert range_drawdown(40, 40, 40) is None
 
-    def test_warning_requires_rebuy_before_another_sell_in_same_cycle(self):
-        strategy = ExtremeValueStrategy()
-        prices = [100, 75, 65, 66, 64, 66, 65]
-        result = strategy._analyze_region(history(prices), {"code": "sz399006"})
-        warnings = [e["trade_date"] for e in result["records"] if e["record_type"] == "warning"]
-        self.assertEqual(warnings, ["2020-01-03"])
-        self.assertFalse(result["last_day_triggered"])
 
-    def test_new_high_does_not_reenable_warning_without_rebuy(self):
-        events = analyze([100, 75, 65, 66, 100, 101, 65], {"rebuy_rise_percent": 60})
-        warnings = [e["trade_date"] for e in events if e["record_type"] == "warning"]
-        self.assertEqual(warnings, ["2020-01-03"])
+def test_warning_requires_multiple_and_strict_rounded_threshold():
+    assert trades(analyze([50, 100, 79])) == []
+    assert trades(analyze([40, 100, 76])) == []
+    assert trades(analyze([40, 100, 75.7])) == [("warning", 75.7)]
+    assert trades(analyze([40, 100, 75.7], {"warning_drop_percent": 50})) == []
 
-    def test_rebuy_sells_below_locked_low_and_restarts_observation(self):
-        prices = [100, 65, 60, 64, 68, 65, 62, 60, 59, 58, 61, 58, 57]
+
+def test_day_high_and_origin_low_instead_of_closes():
+    events = analyze([55, 100, 85], highs=[60, 112, 90], lows=[50, 85, 84])
+    assert not any(e["record_type"] == "origin_low" for e in events)
+    assert trades(events) == [("warning", 85)]
+
+
+def test_reset_only_after_multiple_and_next_cycle_waits_for_confirmation():
+    events = analyze([10, 20, 11, 22.1, 12.9, 20, 13])
+    assert [e["price"] for e in events if e["record_type"] == "cycle_start"] == [10]
+    assert not any(e["record_type"] == "origin_low" for e in events)
+    assert [e["price"] for e in events if e["record_type"] == "cycle_reset"] == [12.9]
+
+
+def test_reset_multiple_progressive_boundary():
+    for high, expected in ((21.94, 0), (21.9445, 0), (22, 0), (22.1, 1)):
+        events = analyze([10, high, 12])
+        assert sum(e["record_type"] == "cycle_reset" for e in events) == expected
+
+
+def test_reset_strict_75_and_custom_threshold():
+    assert not any(event["record_type"] == "cycle_reset" for event in analyze([40, 100, 55]))
+    assert any(event["record_type"] == "cycle_reset" for event in analyze([40, 100, 54.7]))
+    assert not any(event["record_type"] == "cycle_reset" for event in analyze([40, 100, 54.7], {"cycle_reset_drop_percent": 80}))
+
+
+def test_new_low_sells_and_switches_candidate_without_multiple():
+    events = analyze([40, 40, 39])
+    assert trades(events) == [("warning", 39)]
+    assert not any(e["record_type"] == "origin_low" for e in events)
+    assert [e["price"] for e in events if e["record_type"] == "rebuy"] == [40]
+
+
+def test_reset_day_is_new_origin_and_does_not_duplicate_sell():
+    events = analyze([40, 100, 50, 51])
+    reset = next(e for e in events if e["record_type"] == "cycle_reset")
+    assert sum(e["record_type"] == "warning" and e["trade_date"] == reset["trade_date"] for e in events) == 1
+    assert not any(e["record_type"] == "origin_low" for e in events)
+
+
+@pytest.mark.parametrize("code,previous,below,boundary", [
+    ("sh600000", 70, 73.1143, 73.115),
+    ("sz300001", 70, 76.2643, 76.265),
+    ("sz301001", 70, 76.2643, 76.265),
+    ("sh688001", 70, 76.2643, 76.265),
+])
+def test_rebuy_daily_rounds_to_one_decimal_inclusive(code, previous, below, boundary):
+    for close, expected in ((below, False), (boundary, True)):
+        events = analyze([40, 100, previous, close], code=code)
+        assert any(event["record_type"] == "rebuy" for event in after_entry(events)) == expected
+
+
+def test_board_config_is_independent_and_beijing_excluded():
+    prices = [40, 100, 70, 74]
+    config = {"rebuy_rise_percent": 6, "rebuy_rise_percent_growth": 5}
+    assert ("rebuy", 74) not in trades(analyze(prices, config, code="sh600000"))
+    assert ("rebuy", 74) in trades(analyze(prices, config, code="sz300001"))
+    assert not any(kind == "rebuy" for kind, _ in trades(analyze([40, 100, 70, 90], code="bj430047")))
+
+
+@pytest.mark.parametrize("code,gain", [("sh600000", 1.035), ("sz300001", 1.07)])
+def test_two_moderate_gains_in_ten_trading_days(code, gain):
+    prices = [40, 100, 70, 70 * gain, 70, 70 * gain]
+    events = analyze(prices, code=code)
+    buys = [event for event in after_entry(events) if event["record_type"] == "rebuy"]
+    assert len(buys) == 1 and "2次" in buys[0]["reason"]
+    assert buys[0]["trade_date"] == "2009-01-12"
+
+
+def test_moderate_window_expires():
+    prices = [40, 100, 70, 72.45] + [70] * 9 + [72.45]
+    assert not any(event["record_type"] == "rebuy" for event in after_entry(analyze(prices)))
+    prices = [40, 100, 70, 72.45] + [70] * 8 + [72.45]
+    assert any(event["record_type"] == "rebuy" for event in after_entry(analyze(prices)))
+
+
+def test_floor_is_low_from_high_day_to_rebuy_day_and_strict():
+    events = analyze([40, 100, 70, 74, 73, 72], lows=[40, 65, 68, 69, 65, 64])
+    assert trades(events) == [("warning", 70), ("rebuy", 74), ("warning", 72)]
+    assert "65.00-2009-01-06" in next(event["reason"] for event in reversed(events) if event["record_type"] == "warning")
+
+
+def test_new_high_after_rebuy_disables_floor_and_uses_new_line():
+    events = analyze([40, 100, 70, 74, 110, 83], lows=[40, 65, 68, 69, 64, 80])
+    assert trades(events) == [("warning", 70), ("rebuy", 74)]
+    events = analyze([40, 100, 70, 74, 110, 78], lows=[40, 65, 68, 69, 64, 77])
+    assert trades(events)[-1] == ("warning", 78)
+    assert "止损阈值" in next(event["reason"] for event in reversed(events) if event["record_type"] == "warning")
+
+
+def test_no_future_data_changes_historical_signals():
+    prices = [40, 100, 70, 74, 65, 69, 120, 80, 85, 50, 60]
+    full = analyze(prices)
+    for end in range(2, len(prices)):
+        before = analyze(prices[:end])
+        last_date = str(history(prices[:end])["trade_date"].iloc[-1].date())
+        assert trades(before) == trades([event for event in full if event["trade_date"] <= last_date])
+
+
+def test_start_filters_pre_2009_and_persistence_includes_latest_day():
+    data = history([30, 40, 100, 101, 50], start="2008-12-31")
+    strategy = ExtremeValueStrategy()
+    result = strategy.analyze(data, {})
+    assert result["records"][0]["trade_date"] == "2009-01-01"
+    assert next(e for e in result["records"] if e["record_type"] == "cycle_start")["price"] == 40
+
+
+def test_stage_lows_require_25_percent_and_do_not_split_cycles():
+    for prices, expected in (([40, 100, 76, 120], []), ([40, 100, 75, 120], [75]),
+                             ([40, 100, 70, 90, 110, 80], [70, 80])):
         events = analyze(prices)
-        trades = [event for event in events if event["record_type"] in ("warning", "rebuy")]
-        self.assertEqual(
-            [(event["trade_date"], event["record_type"], event["price"]) for event in trades],
-            [("2020-01-02", "warning", 65), ("2020-01-04", "rebuy", 64),
-             ("2020-01-09", "warning", 59), ("2020-01-11", "rebuy", 61),
-             ("2020-01-13", "warning", 57)],
-        )
-        closes = [{"trade_date": f"2020-01-{day:02d}", "close": price} for day, price in enumerate(prices, 1)]
-        records = summarize_records(events, "2020-01-01", "2020-01-13", closes)["records"]
-        reasons = [event["reason"] for event in records if event["record_type"] in ("warning", "rebuy")]
-        self.assertEqual(reasons, ["跌破35%警戒线", "当日涨幅 6.67%", "跌破前期低点（60.00-2020-01-03）",
-                                   "当日涨幅 5.17%", "跌破前期低点（58.00-2020-01-10）"])
+        assert [event["price"] for event in events if event["record_type"] == "low"] == expected
+        assert {event["cycle_no"] for event in events} == {1}
 
-    def test_warning_line_rearms_after_new_high_following_rebuy(self):
-        prices = [100, 65, 60, 64, 120, 130, 90, 84.5]
-        result = ExtremeValueStrategy()._analyze_region(history(prices), {"code": "sz399006"})
-        warnings = [event for event in result["records"] if event["record_type"] == "warning"]
-        self.assertEqual([event["trade_date"] for event in warnings], ["2020-01-02", "2020-01-08"])
-        self.assertIn("基准最高收盘价 130", warnings[-1]["reason"])
-        self.assertTrue(result["last_day_triggered"])
 
-    def test_rebuy_uses_sell_day_as_low_and_requires_gain_above_threshold(self):
-        events = analyze([400, 200, 209, 220, 390, 260, 200, 199])
-        trades = [event for event in events if event["record_type"] in ("warning", "rebuy")]
-        self.assertEqual(
-            [(event["trade_date"], event["record_type"], event["price"]) for event in trades],
-            [("2020-01-02", "warning", 200), ("2020-01-04", "rebuy", 220),
-             ("2020-01-08", "warning", 199)],
-        )
+def test_below_multiple_disables_both_drawdown_rules():
+    events = analyze([50, 100, 62.5, 62.2, 65])
+    assert not any(e["record_type"] == "origin_low" for e in events)
+    assert not any(e["record_type"] == "cycle_reset" for e in events)
+    assert trades(events) == []
 
-    def test_trading_signals_do_not_depend_on_future_peaks(self):
-        prices = [100, 65, 70, 60, 64, 120, 130, 80, 85]
-        for end in range(2, len(prices)):
-            prior = [(e["trade_date"], e["record_type"], e["price"]) for e in analyze(prices[:end])
-                     if e["record_type"] in ("warning", "rebuy")]
-            after = [(e["trade_date"], e["record_type"], e["price"]) for e in analyze(prices)
-                     if e["record_type"] in ("warning", "rebuy") and e["trade_date"] <= f"2020-01-{end:02d}"]
-            self.assertEqual(prior, after)
 
-    def test_initial_observation_and_invalid_rows(self):
-        self.assertEqual(summary(analyze([100, 110, 120]))["periods"][-1]["status"], "current")
-        data = history([100, float("nan"), 75])
-        result = ExtremeValueStrategy()._analyze_region(data, {"code": "x"})
-        self.assertEqual(next(e for e in result["records"] if e["record_type"] == "high")["trade_date"], "2020-01-01")
-        self.assertEqual(ExtremeValueStrategy().analyze(pd.DataFrame(), {})["records"], [])
+def test_first_two_days_buy_initially_without_false_reset():
+    events = analyze([38.545, 39.945], highs=[40.17, 40.67], lows=[38.395, 38.57], start="2019-01-02")
+    assert not any(e["record_type"] in {"cycle_reset", "warning"} for e in events)
+    assert [(e["trade_date"],e["price"]) for e in events if e["record_type"] == "rebuy"] == [("2019-01-02",38.545)]
 
-    def test_parameters(self):
-        self.assertEqual(parse_config({})["interval_percent"], 25)
-        for config in ({"interval_percent": 0}, {"interval_percent": 100}, {"interval_percent": True},
-                       {"interval_percent": float("nan")}, {"initial_high_multiple": 1}):
-            with self.assertRaises(ValueError):
-                parse_config(config)
 
-    def test_rebound_and_drawdown_are_derived_without_schema_fields(self):
-        prices = [100, 70, 90, 60, 80, 59, 75, 110, 82.5]
-        events = analyze(prices)
-        closes = history(prices).to_dict("records")
-        for row in closes:
-            row["trade_date"] = row["trade_date"].strftime("%Y-%m-%d")
-        result = summarize_records(events, "2020-01-01", "2020-01-09", closes)
-        low = result["periods"][-1]["lows"][0]
-        self.assertAlmostEqual(low["drawdown_percent"], 30)
-        self.assertEqual(low["reason"], "跌幅 30.00%（100.00-2020-01-01）")
-        first_high, second_high = result["periods"][-1]["highs"]
-        self.assertEqual(first_high["reason"], "—")
-        self.assertEqual(second_high["reason"], "涨幅 86.44%（59.00-2020-01-06）")
-        self.assertAlmostEqual(low["rebound_percent"], (90 / 70 - 1) * 100)
-        self.assertNotIn("confirmed_date", low)
-        self.assertNotIn("baseline_high", low)
+def test_initial_buy_then_new_lows_sell_once_and_wait_for_rule5():
+    events = analyze([50, 49, 48, 49, 50])
+    assert not any(e["record_type"] == "origin_low" for e in events)
+    assert [e["price"] for e in events if e["record_type"] == "warning"] == [49]
+    assert [e["price"] for e in events if e["record_type"] == "rebuy"] == [50]
 
-    def test_outer_cycle_initial_origin_and_resets(self):
-        prices = [50, 40, 88, 100, 75, 30, 40, 60, 45]
-        events = ExtremeValueStrategy().analyze(history(prices), {"code":"x"})["records"]
-        self.assertEqual([(e["trade_date"],e["price"]) for e in events if e["record_type"]=="initial_low"], [("2020-01-02",40)])
-        self.assertEqual([e["price"] for e in events if e["record_type"]=="cycle_start"], [88,30])
-        self.assertEqual([e["price"] for e in events if e["record_type"]=="cycle_reset"], [30])
-        self.assertNotIn("current_high", {e["record_type"] for e in events})
-        highs=[e["price"] for e in events if e["record_type"]=="high"]
-        self.assertEqual(highs,[100,60])
-        periods=summary(events)["periods"]
-        self.assertEqual(max(p["number"] for p in periods),2)
-        first_cycle = next(period for period in periods if period["number"] == 1)
-        self.assertEqual(first_cycle["cycle_start"]["reason"], "初始点 40 点上涨至 2.2倍")
-        self.assertFalse(any(e["record_type"]=="warning" and e["trade_date"]=="2020-01-06" for e in events))
 
-    def test_no_low_before_first_high(self):
-        events = ExtremeValueStrategy().analyze(history([40, 90, 72, 120, 89]), {"code": "x"})["records"]
-        period = summary(events)["periods"][0]
-        self.assertEqual([low["trade_date"] for low in period["lows"]], ["2020-01-05"])
-        self.assertEqual(period["highs"][0]["reason"], "—")
+def test_consecutive_new_lows_reset_origins_without_repeated_sells():
+    events = analyze([40,39,38,37,45])
+    assert not any(e["record_type"] == "origin_low" for e in events)
+    assert [e["price"] for e in events if e["record_type"] == "warning"] == [39]
+    assert [e["price"] for e in events if e["record_type"] == "rebuy"] == [40,45]
 
-    def test_no_trading_before_initial_multiple(self):
-        events=ExtremeValueStrategy().analyze(history([100,60,80,50]),{})["records"]
-        self.assertEqual([e["record_type"] for e in events],["initial_low"])
-        self.assertEqual(events[0]["price"],50)
 
-    def test_confirmed_interval_minimum_is_saved_once(self):
-        events = analyze([100, 70, 90, 110, 80])
-        lows = [e for e in events if e["record_type"] == "low" and e["cycle_no"] == 1]
-        self.assertEqual(len(lows), 2)
-        self.assertEqual(lows[0]["price"], 70)
-        self.assertEqual(lows[0]["is_latest_extreme"], 1)
-        self.assertIn("同时为区间最低", lows[0]["reason"])
+def test_empty_position_survives_reset_and_waits_for_rebuy():
+    events = analyze([40,100,70,50,49,48,60,55])
+    signals = [(e["record_type"],e["price"]) for e in after_entry(events) if e["record_type"] in {"warning","rebuy"}]
+    assert signals == [("warning",70),("rebuy",60),("warning",55)]
+    assert not any(e["record_type"] == "warning" and e["price"] in {50,49,48} for e in events)
 
-    def test_equal_minimum_keeps_first_and_cycle_minimum_is_derived(self):
-        events = ExtremeValueStrategy().analyze(history([40, 100, 70, 70, 90, 110, 80]), {})["records"]
-        result = summary(events)
-        lows = [e for e in result["records"] if e["record_type"] == "low"]
-        lowest = next(e for e in lows if e["price"] == 70)
-        self.assertEqual(lowest["trade_date"], "2020-01-03")
-        self.assertTrue(lowest["is_cycle_minimum"])
-        self.assertEqual(sum(e["is_cycle_minimum"] for e in lows), 1)
-        self.assertTrue(all(e["record_type"] != "minimum" for e in events))
 
-    def test_stage_extremes_never_split_cycle(self):
-        prices = [40, 100, 70, 90, 110, 80, 105, 130, 95]
-        events = ExtremeValueStrategy().analyze(history(prices), {})["records"]
-        self.assertEqual({e["cycle_no"] for e in events}, {0,1})
-        result = summary(events)
-        self.assertEqual(result["completed_count"], 0)
-        period = result["periods"][0]
-        self.assertEqual(period["start_date"], "2020-01-02")
-        self.assertEqual([e["price"] for e in period["highs"]], [100,110,130])
-        self.assertEqual(period["high"]["price"], 130)
-        self.assertEqual(period["low"]["price"], 70)
-        self.assertAlmostEqual(period["lows"][0]["drawdown_percent"], 30)
-        self.assertTrue(all(e["cycle_no"]==1 for e in period["records"]))
+def test_moderate_gain_window_survives_reset_without_multiple():
+    events = analyze([40,100,70,72.45,50,51.75])
+    buys = [e for e in after_entry(events) if e["record_type"] == "rebuy"]
+    assert [e["price"] for e in buys] == [51.75]
+    assert "2次" in buys[0]["reason"]
 
-    def test_reset_is_only_completed_cycle_and_excludes_trigger_price(self):
-        prices=[40,100,70,90,30,60,45]
-        events=ExtremeValueStrategy().analyze(history(prices), {})["records"]
-        result=summary(events)
-        self.assertEqual(result["completed_count"],1)
-        previous=next(p for p in result["periods"] if p["number"]==1)
-        current=next(p for p in result["periods"] if p["number"]==2)
-        self.assertEqual(previous["end_date"],"2020-01-05")
-        self.assertEqual(current["start_date"],"2020-01-05")
-        self.assertEqual(previous["low"]["price"],70)
-        self.assertEqual(current["low"]["price"],45)
 
-    def test_persistence_rolls_back_and_saves_metadata(self):
-        for fail in (False, True):
-            conn = MagicMock()
-            cursor = conn.cursor.return_value.__enter__.return_value
-            cursor.fetchone.return_value = {"code": "sz399006"}
-            if fail:
-                cursor.executemany.side_effect = RuntimeError("write failed")
-            with patch("app.strategy.strategies.extreme_value.get_connection", return_value=conn):
-                if fail:
-                    with self.assertRaises(RuntimeError):
-                        ExtremeValueStrategy().calculate_and_save(history([40,100,75]), {"code":"sz399006"})
-                    conn.rollback.assert_called_once()
-                    conn.commit.assert_not_called()
-                else:
-                    ExtremeValueStrategy().calculate_and_save(history([40,100,75]), {"code":"sz399006"})
-                    conn.commit.assert_called_once()
-                    sql, rows = cursor.executemany.call_args.args
-                    self.assertNotIn("confirmed_date", sql)
-                    self.assertNotIn("baseline_high", sql)
-                    self.assertTrue(all(len(row) == 8 for row in rows))
-            conn.close.assert_called_once()
+def test_period_is_visible_after_confirmation_and_counts_only_after_completion():
+    data = history([40, 80, 39, 38, 39, 84, 48])
+    strategy = ExtremeValueStrategy()
+    pending = strategy.analyze(data.iloc[:-2], {})["records"]
+    assert summarize_records(pending, "2009-01-05", "2009-01-09")["periods"] == []
+    assert not any(e["record_type"] == "origin_low" for e in pending)
+    active = strategy.analyze(data.iloc[:-1], {})["records"]
+    active_summary = summarize_records(active, "2009-01-05", "2009-01-12")
+    assert active_summary["completed_count"] == 0
+    current, = active_summary["periods"]
+    assert (current["status"], current["start_date"], current["end_date"]) == ("current", "2009-01-08", None)
+    assert current["high_start"]["price"] == 84
+    assert current["cycle_high"]["price"] == 84
+    assert "cycle_reset" not in current
+    events = strategy.analyze(data, {})["records"]
+    summary = summarize_records(events, "2009-01-05", "2009-01-13")
+    assert summary["completed_count"] == 1
+    period, = summary["periods"]
+    assert period["start_date"] == "2009-01-08"
+    assert period["origin"]["price"] == 38
+    activation, = [e for e in events if e["record_type"] == "high_start"]
+    assert (activation["trade_date"], activation["price"]) == ("2009-01-12", 84)
 
-    def test_latest_day_persistence_follows_thresholds(self):
-        cases = (
-            ("初始观察创新低", [40, 39], False),
-            ("周期内创新高", [40, 100, 101], False),
-            ("周期内小幅回撤", [40, 100, 99], False),
-            ("首次开始周期", [40, 88], True),
-            ("阶段高点确认", [40, 100, 75], True),
-            ("阶段低点确认", [40, 100, 72, 90], True),
-            ("警戒", [40, 100, 75, 65], True),
-            ("再买入", [40, 100, 65, 68], True),
-            ("再买入后卖出", [40, 100, 65, 68, 64], True),
-            ("周期重置", [40, 100, 30], True),
-        )
-        strategy = ExtremeValueStrategy()
-        basic = {"code": "sz399006"}
-        for name, prices, triggered in cases:
-            with self.subTest(name=name):
-                conn = MagicMock()
-                cursor = conn.cursor.return_value.__enter__.return_value
-                cursor.fetchone.side_effect = [basic, {"latest_date": None}]
-                cursor.fetchall.return_value = [
-                    {"trade_date": str(day)[:10], "close": close}
-                    for day, close in zip(history(prices)["trade_date"], prices)
-                ]
-                expected_prices = prices if triggered else prices[:-1]
-                expected = strategy.analyze(history(expected_prices), basic)["records"]
-                with patch("app.strategy.strategies.extreme_value.get_connection", return_value=conn):
-                    strategy.calculate_and_save(history(prices), basic)
-                saved = cursor.executemany.call_args.args[1]
-                self.assertEqual(
-                    [(row[1], row[2], row[3], row[5]) for row in saved],
-                    [(row["trade_date"], row["record_type"], row["price"], row["reason"]) for row in expected],
-                )
 
-    def test_results_include_latest_close_without_a_saved_event(self):
+def test_75_reset_while_holding_emits_one_sell_and_does_not_rearm():
+    events = analyze([40, 100, 50, 51, 50], {"warning_drop_percent": 90})
+    signals = [(event["record_type"], event["price"]) for event in after_entry(events) if event["record_type"] in {"warning", "rebuy"}]
+    assert signals == [("warning", 50)]
+    assert sum(event["record_type"] == "cycle_reset" for event in events) == 1
+
+
+def test_summary_and_qfq_display_use_range_origin():
+    data = formal_history([40, 100, 70, 74, 50])
+    events = ExtremeValueStrategy().analyze(data, {"code": "sh600000"})["records"]
+    for event_id, event in enumerate(events):
+        event["id"] = event_id
+    closes = [{**row, "trade_date": str(row["trade_date"].date())} for row in data.to_dict("records")]
+    result = summarize_records(events, "2009-01-05", "2009-01-09", closes)
+    assert result["periods"][0]["lows"][0]["drawdown_percent"] == 50
+    display = [{**row, "close": row["close"] / 10, "low": row["low"] / 10, "high": row["high"] / 10} for row in closes]
+    periods = build_display_periods(result, display, {})
+    assert periods[0]["cycle_start"]["price"] == 4
+    assert "参考价 7.60" in periods[0]["warnings"][0]["display_reason"]
+    assert periods[0]["current_drawdown_percent"] is None
+    assert build_display_periods(result, display[:-1], {}) == []
+
+
+def test_save_rolls_back_and_does_not_generate_reminders():
+    for fail in (False, True):
         conn = MagicMock()
         cursor = conn.cursor.return_value.__enter__.return_value
-        cursor.fetchall.side_effect = [
-            [{"trade_date": "2020-01-01", "close": 40}, {"trade_date": "2020-01-02", "close": 39}],
-            [],
-            [],
-        ]
-        with patch("app.api.strategy.get_connection", return_value=conn):
-            result = get_extreme_results("sz399006")
-        self.assertEqual((result["last_date"], result["last_close"]), ("2020-01-02", 39.0))
-        self.assertEqual(result["records"], [])
-        conn.commit.assert_not_called()
+        cursor.fetchone.return_value = {"code": "sh600000"}
+        if fail:
+            cursor.executemany.side_effect = RuntimeError("write failed")
+        with patch("app.strategy.strategies.extreme_value.get_connection", return_value=conn):
+            if fail:
+                with pytest.raises(RuntimeError):
+                    ExtremeValueStrategy().calculate_and_save(history([40, 100, 70]), {"code": "sh600000"})
+                conn.rollback.assert_called_once()
+                conn.commit.assert_not_called()
+            else:
+                ExtremeValueStrategy().calculate_and_save(history([40, 100, 70]), {"code": "sh600000"})
+                conn.commit.assert_called_once()
+            assert all("reminder_operation" not in call.args[0] for call in cursor.execute.call_args_list)
+            conn.close.assert_called_once()
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_watchlist_range_drawdown():
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = [{"has_pending_reminder": 0, "last_close": 76, "latest_high_price": 100,
+                                    "cycle_origin_price": 40, "high_active": 1, "display_last_close": 7.6, "display_high_price": 10,
+                                    "initial_amount": None, "initial_qty": None, "strategy_cash": None, "strategy_position": None}]
+    with patch("app.api.watchlist.get_connection", return_value=conn):
+        assert list_watchlist()[0]["drawdown_percent"] == 40
+
+
+def test_results_include_latest_close_without_saved_event():
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchall.side_effect = [[{"trade_date": "2020-01-01", "close": 39}], [], []]
+    with patch("app.api.strategy.get_connection", return_value=conn):
+        result = get_extreme_results("sz399006")
+    assert result["last_close"] == 39
+    assert result["records"] == []
+
+
+def test_initial_position_can_sell_next_day_without_wait():
+    data = formal_history([40, 100], highs=[40, 100], lows=[40, 65], start="2020-01-02")
+    data.loc[data.index[-1], "close"] = 70
+    events = ExtremeValueStrategy().analyze(data, {})["records"]
+    assert [(event["record_type"], event["price"]) for event in after_entry(events)
+            if event["record_type"] in {"warning", "rebuy"}] == [("warning", 70)]
+    assert next(event for event in events if event["record_type"] == "warning")["trade_date"] == "2020-01-03"
+
+
+def test_rebuy_on_rule5_after_new_low_without_breakthrough():
+    events = analyze([40,39,40.8])
+    assert [e["price"] for e in events if e["record_type"] == "rebuy"] == [40,40.8]
+    assert [e["price"] for e in events if e["record_type"] == "high_start"] == []
+
+
+def test_75_reset_can_close_position_before_20_days():
+    events = ExtremeValueStrategy().analyze(formal_history([40, 100, 50], start="2020-01-02"),
+                                          {}, {"warning_drop_percent": 90})["records"]
+    sells = [event for event in events if event["record_type"] == "warning"]
+    assert len(sells) == 1 and "持仓清仓" in sells[0]["reason"]
+
+
+def test_below_multiple_trades_through_long_history():
+    events = analyze([40,80]+[60]*25+[39,40,38,39,37])
+    assert not any(e["record_type"] == "origin_low" for e in events)
+    assert [e["price"] for e in events if e["record_type"] == "warning"] == [39]
+    assert [e["price"] for e in events if e["record_type"] == "rebuy"] == [40]
+
+
+def test_rounded_equal_220_does_not_confirm_formal_period_or_generate_buy():
+    events = analyze([40, 88, 48])
+    assert not any(e["record_type"] in {"cycle_start", "high_start", "cycle_reset"} for e in events)
+    assert [e["price"] for e in events if e["record_type"] == "rebuy"] == [40]
+    assert [e["price"] for e in events if e["record_type"] == "warning"] == []
+
+
+def test_new_origin_ignores_old_peak_and_rebuy_floor():
+    events = analyze([40,100,70,50,49,51.5,52])
+    assert [e["price"] for e in events if e["record_type"] == "high_start"] == [100]
+    assert [e["price"] for e in events if e["record_type"] == "rebuy"] == [40,51.5]
+    assert [e["price"] for e in events if e["record_type"] == "warning"] == [70]
+
+
+def test_drawdown_waits_for_new_origin_high_after_reset_and_rebuy():
+    events = analyze([40, 100, 50, 55, 59, 53])
+    assert trades(events) == [("cycle_reset", 50), ("warning", 50), ("rebuy", 55)]
+
+
+def test_display_has_no_period_without_multiple():
+    data = formal_history([40,80,60,39,70,50],start="2020-01-02")
+    events = ExtremeValueStrategy().analyze(data,{})["records"]
+    for event_id,event in enumerate(events):event["id"]=event_id
+    rows=[{**r,"trade_date":str(r["trade_date"].date())} for r in data.to_dict("records")]
+    summary=summarize_records(events,rows[0]["trade_date"],rows[-1]["trade_date"],rows)
+    display=build_display_periods(summary,rows,{})
+    assert summary["periods"] == display == []
+    assert not any(e["record_type"] == "origin_low" for e in summary["records"])
+    assert [e["price"] for e in summary["records"] if e["record_type"] == "warning"] == [39, 50]
+
+
+def test_only_initial_buy_is_automatic_and_multiple_is_not_buy_signal():
+    events=analyze([40,100,50,49,70,48,60,110,70])
+    buys=[e for e in events if e["record_type"] == "rebuy"]
+    assert [e["price"] for e in buys] == [40,70,60]
+    assert not any(e["price"] == 110 for e in buys)
+    assert len([e for e in events if e["record_type"] == "cycle_start"]) == 2
+
+
+def test_new_origin_can_rebuy_on_close_if_already_empty():
+    # 已空仓，当天盘中创新低，但收盘满足规则5；日线只给收盘B，不推断盘中交易顺序。
+    events = analyze([40, 90, 60, 64], highs=[40, 90, 60, 65], lows=[40, 90, 60, 39])
+    buys = [e for e in events if e["record_type"] == "rebuy"]
+    assert [e["price"] for e in buys] == [40, 64]
+    assert buys[-1]["cycle_no"] == 1
+    assert [e["price"] for e in events if e["record_type"] == "warning"] == [60]
+
+
+def test_initial_buy_uses_close_and_initial_floor_uses_daily_low():
+    events = analyze([42, 41], highs=[45, 44], lows=[40, 39])
+    assert [e["price"] for e in events if e["record_type"] == "rebuy"] == [42]
+    assert not any(e["record_type"] == "origin_low" for e in events)
+    assert [e["price"] for e in events if e["record_type"] == "warning"] == [41]
+
+
+def test_cycle_saves_only_final_daily_high_and_four_cycle_events():
+    events = analyze([40, 80, 90, 90, 50], highs=[40, 89, 110, 110, 90])
+    cycle_events = [e for e in events if e["record_type"] not in {"rebuy", "warning", "high", "low"}]
+    assert [(e["record_type"], e["price"], e["trade_date"]) for e in cycle_events] == [
+        ("cycle_start", 40, "2009-01-05"),
+        ("high_start", 89, "2009-01-06"),
+        ("cycle_high", 110, "2009-01-07"),
+        ("cycle_reset", 50, "2009-01-09"),
+    ]
+
+
+def test_rebuy_uses_accumulated_cash_when_last_sale_cannot_buy_one_lot():
+    dates = [f"2020-01-{day:02d}" for day in range(1, 8)]
+    opens = [Decimal(price) for price in ("1", "1", "1", "6.25", "2", "8", "1")]
+    records = [
+        {"trade_date": day, "record_type": kind}
+        for day, kind in zip(dates, ("rebuy", "warning", "rebuy", "warning", "rebuy"))
+    ]
+    _add_executions(records, dates, opens)
+
+    assert records[2]["cash_after"] == 375
+    assert records[3]["trade_amount"] == 200
+    assert records[3]["cash_after"] == 575
+    assert "execution_date" not in records[4]
+    opens[5] = Decimal("5")
+    records = [{"trade_date": e["trade_date"], "record_type": e["record_type"]} for e in records]
+    _add_executions(records, dates, opens)
+    assert records[4]["trade_qty"] == 100
+    assert records[4]["cash_after"] == 75

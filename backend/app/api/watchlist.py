@@ -47,7 +47,7 @@ def candidate_codes(num: str) -> list[str]:
 
 class WatchlistAddRequest(BaseModel):
     code: str = Field(..., description="归一化代码（如 sh600000 / sz000001）")
-    start_date: Optional[str] = Field(None, description="采集起始 YYYY-MM-DD（缺省=2019-01-01）")
+    start_date: Optional[str] = Field(None, description="采集起始 YYYY-MM-DD（缺省=2009-01-01）")
     end_date: Optional[str] = Field(None, description="采集结束 YYYY-MM-DD（缺省=今天）")
 
 
@@ -137,38 +137,79 @@ def list_watchlist() -> list[dict]:
                           s.first_kline_date, s.last_kline_date,
                           s.basic_synced, s.collect_status,
                           s.error_msg, s.collect_updated_at,
-                          k.close AS last_close, h.price AS latest_high_price,
-                          k.qfq_close AS display_last_close, kh.qfq_close AS display_high_price,
+                          k.qfq_close AS last_close, c.price AS cycle_origin_price,
+                          EXISTS (SELECT 1 FROM strategy_extreme_record a WHERE a.code = s.code
+                                  AND a.cycle_no = c.cycle_no AND a.record_type = 'high_start'
+                                  AND a.trade_date >= c.trade_date
+                                  AND NOT EXISTS (SELECT 1 FROM strategy_extreme_record z
+                                      WHERE z.code = s.code AND z.cycle_no = c.cycle_no
+                                        AND z.record_type = 'cycle_reset')) AS high_active,
+                          (SELECT MAX(d.qfq_high) FROM stock_daily_kline d
+                           WHERE d.code = s.code AND d.trade_date >= c.trade_date) AS latest_high_price,
+                          k.qfq_close AS display_last_close,
+                          first_fill.trade_amount AS initial_amount,
+                          first_fill.trade_qty AS initial_qty,
+                          last_fill.cash_after AS strategy_cash,
+                          last_fill.position_qty_after AS strategy_position,
+                           (SELECT MAX(d.qfq_high) FROM stock_daily_kline d
+                           WHERE d.code = s.code AND d.trade_date >= c.trade_date) AS display_high_price,
                           EXISTS (SELECT 1 FROM reminder_operation r
                                   WHERE r.code = s.code AND r.status = %s) AS has_pending_reminder
                    FROM stock_info s
                    LEFT JOIN stock_daily_kline k ON k.code = s.code
                      AND k.trade_date = (
                        SELECT MAX(d.trade_date) FROM stock_daily_kline d
-                       WHERE d.code = s.code AND d.close > 0
+                       WHERE d.code = s.code AND d.qfq_close IS NOT NULL
                      )
-                   LEFT JOIN strategy_extreme_record h ON h.id = (
+                   LEFT JOIN strategy_extreme_record first_fill ON first_fill.id = (
                      SELECT e.id FROM strategy_extreme_record e
-                     WHERE e.code = s.code AND e.record_type = %s
-                       AND e.trade_date <= k.trade_date
-                     ORDER BY e.trade_date DESC, e.id DESC LIMIT 1
+                     WHERE e.code = s.code AND e.trade_no = 1
+                     ORDER BY e.id LIMIT 1
                    )
-                   LEFT JOIN stock_daily_kline kh ON kh.code = s.code AND kh.trade_date = h.trade_date
+                   LEFT JOIN strategy_extreme_record last_fill ON last_fill.id = (
+                     SELECT e.id FROM strategy_extreme_record e
+                     WHERE e.code = s.code AND e.trade_no IS NOT NULL
+                     ORDER BY e.trade_no DESC, e.id DESC LIMIT 1
+                   )
+                   LEFT JOIN strategy_extreme_record c ON c.id = (
+                     SELECT e.id FROM strategy_extreme_record e
+                     WHERE e.code = s.code AND e.record_type IN (%s, %s)
+                       AND e.trade_date <= k.trade_date
+                     ORDER BY e.cycle_no DESC, e.trade_date DESC, e.id DESC LIMIT 1
+                   )
                    ORDER BY CAST(SUBSTRING(s.code, 3) AS UNSIGNED), s.code""",
-                ("pending", "high"),
+                ("pending", "cycle_start", "origin_low"),
             )
             rows = cur.fetchall()
             for row in rows:
                 row["has_pending_reminder"] = bool(row["has_pending_reminder"])
                 close, high = row["last_close"], row["latest_high_price"]
+                origin = row.pop("cycle_origin_price")
+                active = bool(row.pop("high_active"))
+                if not active:
+                    high = None
+                    row["display_high_price"] = None
                 row["drawdown_percent"] = (
-                    float((high - close) / high * 100)
-                    if close is not None and high is not None and high > 0 else None
+                    float((high - close) / (high - origin) * 100)
+                    if close is not None and high is not None and origin is not None and high > origin else None
                 )
                 for key in ("display_last_close", "display_high_price"):
                     row[key] = float(row[key]) if row[key] is not None else None
                 row["last_close"] = float(close) if close is not None else None
                 row["latest_high_price"] = float(high) if high is not None else None
+                principal = row.pop("initial_amount")
+                initial_qty = row.pop("initial_qty")
+                cash = row.pop("strategy_cash")
+                position = row.pop("strategy_position")
+                can_value = close is not None and principal is not None and principal > 0
+                row["hold_return_percent"] = (
+                    float((initial_qty * close - principal) / principal * 100)
+                    if can_value and initial_qty is not None else None
+                )
+                row["strategy_return_percent"] = (
+                    float((cash + position * close - principal) / principal * 100)
+                    if can_value and cash is not None and position is not None else None
+                )
             return rows
     finally:
         conn.close()

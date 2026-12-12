@@ -18,7 +18,7 @@ from app.collector.datasources.tencent_ws import TencentWSDataSource, normalize_
 from app.db.connection import get_connection
 
 # 历史数据起点（设计约定 2019 年至今）
-DEFAULT_START = "2019-01-01"
+DEFAULT_START = "2009-01-01"
 # 基础信息同步周期（天）
 BASIC_SYNC_DAYS = 7
 # 批量落库每批行数

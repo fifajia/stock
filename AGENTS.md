@@ -139,7 +139,7 @@ stock/
 | `backend/app/manage_users.py` | 命令行创建、重置密码、设置角色和停用账号 |
 | `backend/app/db/connection.py` | 数据库连接（`get_connection()`） |
 | `backend/app/api/operation_reminders.py` | 操作提醒查询、完成/忽略确认；建表用 `backend/sql/operation_reminders.sql` |
-| `backend/app/strategy/reminders.py` | 最新B/S提醒选择与前复权文案快照；与策略事件同事务保存 |
+| `backend/app/strategy/reminders.py` | 独立提醒选择与前复权快照服务；历史回测不再调用 |
 | `frontend/src/pages/OperationReminders.tsx` | 操作提醒筛选、分页、确认与K线定位 |
 | `backend/app/collector/datasources/base.py` | 数据源抽象接口 `DataSource` |
 | `backend/app/collector/datasources/tencent_ws.py` | 腾讯自选股实现 + `normalize_code` 代码归一化 |
@@ -191,9 +191,11 @@ stock/
 | 一键部署及初始化校验 | `deploy/deploy.sh`、`deploy/bootstrap.py`；服务器目录 `/home/project/stock`，动态定位项目；生成独立数据库密码，空账号库创建 admin，已有账号保留；详细步骤与启停命令见 `docs/06` |
 | 改初始化建表 SQL | `backend/sql/schema.sql`；部署文档 `docs/06` 链接到该脚本，不重复粘贴完整 SQL；涉及表结构时同步数据库设计文档 |
 
-策略参数模板位于 `backend/app/strategy/strategies/extreme_value.json`。全部使用收盘价；周期仅由初始低点上涨2.2倍开始、累计高收盘回撤70%重置，cycle_no只在重置时递增。25%只识别周期内阶段高低点，不新增周期或子区间。低点必须先从阶段高点或确认后的反弹高点回撤达到25%才进入识别，反弹25%确认阶段低点；区域最低值同样须相对阶段高点回撤达标，但不要求反弹确认。首个阶段高点之前不单独生成low，高点当天和回撤不足阈值不补造low；无合格低点时low为空，initial_low仍保留。highs/lows返回阶段极值，high/low引用本周期最高最低，统一high/low类型去重。明细回撤使用最近在先的阶段高点，涨幅使用两个阶段高点之间的最低阶段低点，不增加确认日与基准字段。警戒35%；再买入按代码分板块，沪深主板 rebuy_rise_percent 默认4.5%，创业板（sz300/sz301）及科创板（sh688/sh689）rebuy_rise_percent_growth 默认9%，两个阈值独立配置，其他标的沿用前者。单股入口components/kline/ExtremeResults.tsx、图层KLineChart.tsx，规则见docs/05。
 
 **B. 页面 ↔ 接口 ↔ 后端文件（改前端先看它调的谁）**
+
+
+买卖规则：首根有效日线收盘确认初始买入信号，所有 B/S 信号统一按次一有效交易日前复权开盘价模拟成交；新低换起点且持仓卖出；40%止损不受倍数限制；周期独立判断，倍数逐位保留两位后严格大于2.20才启用高点，满足75%结束条件才计作周期；买卖信号可在周期确认前出现。换起点不自动买回，空仓跨周期按规则5再买入，详见docs/05。
 
 股票管理新增确认后，`pages/Watchlist.tsx`先调用POST /api/watchlist同步所选区间K线，成功后自动调用极值策略计算接口；同步失败跳过计算，计算失败保留行情并显示错误。完成后刷新列表，计算成功后刷新提醒数量。
 
@@ -202,8 +204,8 @@ stock/
 | 前端页面 | 调用的接口 | 后端实现 |
 |---|---|---|
 | 登录 `pages/Login.tsx`、顶部退出 | `POST /api/auth/login`、`GET /api/auth/me`、`POST /api/auth/logout` | `api/auth.py`；业务接口统一登录校验，写操作仅 `operator` 可用 |
-| 操作提醒 `pages/OperationReminders.tsx`、左侧菜单气泡 | `GET /api/operation-reminders`、`GET /api/operation-reminders/pending-count`、`PATCH /api/operation-reminders/{id}/status`、`PATCH /api/operation-reminders/status` | `api/operation_reminders.py`；待确认/已处理/忽略，支持当前页勾选批量确认，整批事务保存确认人和时间；气泡完整加载时查询，单条/批量确认复用列表数量（失败则单独查）；手工计算、逐股更新后的计算、删除股票成功后统一调用 appStore.refreshReminderCount，不轮询。每股每次计算最多新增最新B/S一条，不补发已有提醒日期及之前的历史点位 |
-| 股票池 `pages/Watchlist.tsx` | `/api/watchlist` 增删查（列表返回最新收盘价、最近策略高点、回撤幅度及 has_pending_reminder；状态列在日期前，状态显示提醒/正常，点击提醒跳转到该股待确认提醒）、`/search`、`/resync`、`/sync-latest`；批量删除传入非空 codes 数组，在同一事务中清除所选标的的基础信息、股票池记录、采集进度、K 线、策略结果、极值事件 | `api/watchlist.py` → `collector/service.py`；`SyncLatestDialog.tsx` 逐股同步后调用极值策略计算接口，实时展示同步/计算状态 |
+| 操作提醒 `pages/OperationReminders.tsx`、左侧菜单气泡 | `GET /api/operation-reminders`、`GET /api/operation-reminders/pending-count`、`PATCH /api/operation-reminders/{id}/status`、`PATCH /api/operation-reminders/status` | `api/operation_reminders.py`；待确认/已处理/忽略，支持当前页勾选批量确认，整批事务保存确认人和时间；气泡完整加载时查询，单条/批量确认复用列表数量（失败则单独查）；手工计算、逐股更新后的计算、删除股票成功后统一调用 appStore.refreshReminderCount，不轮询。当前历史回测不生成提醒，已有提醒查询和确认保留 |
+| 股票池 `pages/Watchlist.tsx` | `/api/watchlist` 增删查（列表返回最新收盘价、最新计算起点以来累计最高价、区间回撤幅度、策略收益率、期初买入后持有收益率及 has_pending_reminder；状态列在日期前，状态显示提醒/正常，点击提醒跳转到该股待确认提醒）、`/search`、`/resync`、`/sync-latest`；批量删除传入非空 codes 数组，在同一事务中清除所选标的的基础信息、股票池记录、采集进度、K 线、策略结果、极值事件 | `api/watchlist.py` → `collector/service.py`；`SyncLatestDialog.tsx` 逐股同步后调用极值策略计算接口，实时展示同步/计算状态 |
 | 股票分析 `pages/Analysis.tsx` | `/api/kline/list`、`/api/kline/{code}`、`POST /api/strategies/extreme_value/calculate/{code}`、`GET /api/strategies/extreme_value/results/{code}` | `api/kline.py`、`api/strategy.py`；单股手工计算、25%收盘大区间、多低点及回撤、跌幅及反弹比例与K线标记；结果查询从本地日线返回 `last_date` 和 `last_close` 供周期表展示 |
 
 **C. 问题排查 → 先看哪（不改代码也能定位）**
@@ -233,7 +235,7 @@ stock/
 | 1 | `stock_info` | 股票基础信息、关注属性和采集进度（PK `code`），所有添加股票均为关注股票 | 千级 |
 | 2 | `stock_daily_kline` | 后复权 OHLC 与真实前复权 qfq_* 共存（PK `(code, trade_date)`），成交量和来源共用 | 百万级 |
 | 3 | `strategy_config` | 策略运行时配置（PK `strategy_key`） | 十级 |
-| 4 | `strategy_extreme_record` | 极值事件，cycle_no 周期编号、is_latest_extreme 最终高低点标记；旧算法表用 backend/sql/extreme_record_intervals.sql 后重算 | 千级至十万级 |
+| 4 | `strategy_extreme_record` | 极值事件及次日开盘模拟成交（完整周期仅保存起点、倍数确认点、最终高点、结束低点），详见 docs/03、docs/05；已有库先执行 backend/sql/extreme_record_executions.sql 再重新计算。cycle_no 周期编号、is_latest_extreme 最终高低点标记；旧算法表用 backend/sql/extreme_record_intervals.sql 后重算 | 千级至十万级 |
 | 5 | `user_account` | 登录账号、密码哈希、角色（reader/operator）、启用状态及失败冷却 | 个位至十级 |
 | 6 | `user_session` | 随机会话摘要、用户逻辑关联、到期时间 | 十级 |
 | 7 | `reminder_operation` | 买卖操作确认提醒，真实前复权价格及策略详情说明快照，不保存参数；无B/S不写空记录 | 千级 |
@@ -260,11 +262,11 @@ stock/
 - **当天行情校验**：使用北京时间 UTC+8，15:30 前不要求当天日线，前复权完整性核对跳过当天；历史日期正常校验。15:30 起当天缺失时按数据源行情日期和成交量确认是否有当日成交，休市/停牌不强求；确有成交缺日线时扩大区间额外重试最多3次后才报错。无法确认行情日期时明确提示，不当作休市。
 
 - **复权口径**：K 线统一存「**后复权 HFQ**」。`tencent_ws.get_daily_kline` 默认 `fq="hfq"`；
-  真实前复权展示取 `stock_daily_kline.qfq_*`，禁止单因子近似转换；日常同步核对最近 5 个已保存交易日，发现价格变化或历史缺口时整段刷新。策略查询的 `display_periods` 按最新前复权重算原周期内的展示高低点和说明，警戒线按前复权高点的 65%（随参数）绘制；策略阈值和触发日期仍使用后复权。
+  真实前复权展示取 `stock_daily_kline.qfq_*`，禁止单因子近似转换；日常同步核对最近 5 个已保存交易日，发现价格变化或历史缺口时整段刷新。策略查询的 `display_periods` 按最新前复权重算原周期内的展示高低点和说明，止损参考线按前复权高点－（高点－起点低价）×止损阈值绘制；策略阈值和触发日期仍使用前复权。
   指数（sh000001 / sz399006 等）无复权概念走 `day`。后复权是累计价，**与实时现价不可
   直接比较**；将来「实时监控接近阈值」需用百分比偏离表达。
-- **历史起点**：`2019-01-01`（`DEFAULT_START`）。
-- **操作提醒**：策略仍用后复权计算，提醒价格只记录真实前复权；原因与详情表共用格式化。以同股同策略全部状态提醒的最大交易日期去重，每次仅新增其后的最新B/S一条；70%周期重置对应清仓S，无信号不写记录，不记录扫描进度或策略参数。确有新提醒时，同事务将同股旧待确认提醒自动忽略，再新增最新待确认；自动忽略不记录人工确认人或确认时间。
+- **历史起点**：`2009-01-01`（`DEFAULT_START`）；上市较晚从上市后首根有效日线起算。本地历史不足须补齐，分析接口不自动访问数据源。
+- **操作提醒**：当前历史回测保存B/S信号和模拟成交，不生成或修改提醒；已有提醒列表与确认保留，实时提醒后续单独实现。
 - **代码归一化**：统一小写带前缀，`sh600000` / `sz000001` / `bj430047`；
   入口 `normalize_code()`（`tencent_ws.py`）。
 - **涨跌配色（A 股惯例）**：红涨 `#ef232a` / 绿跌 `#14b143`。
@@ -476,3 +478,6 @@ ls docs/01-技术选型与整体架构设计.md docs/02-插件式架构与两阶
 
 引用列表（章节号失效时回这里核对）：§1 项目概览 / §2 技术栈 / §3 目录结构 / §3.6 定位索引 /
 §4 数据库 / §5 数据口径 / §6 开发纪律 / §7 启停 / §8 校验 / §9 红线 / §10 命令速查 / §11 本表。
+
+2026-12-11价格口径：所有策略计算、起点/高低点、2.2倍门槛、40%/75%回撤、B/S事件、股票池与K线展示均只使用真实前复权qfq_*。后复权OHLC暂保留采集存储，但不得参与业务计算或展示，禁止缺前复权时回退。计算入口遇前复权OHLC缺失须先报错补齐；切换后重算已有策略事件。K线items与qfq_items均为前复权，昨收由前复权收盘派生。
+

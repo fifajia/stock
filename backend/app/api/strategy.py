@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 import pandas as pd
@@ -12,7 +13,7 @@ from pydantic import BaseModel, Field
 from app.db.connection import get_connection
 from app.strategy.registry import get_definition
 from app.collector.datasources.tencent_ws import normalize_code
-from app.strategy.strategies.extreme_value import ExtremeValueStrategy, build_display_periods, summarize_records
+from app.strategy.strategies.extreme_value import BACKTEST_START, ExtremeValueStrategy, build_display_periods, summarize_records
 
 router = APIRouter(prefix="/api/strategies", tags=["strategies"])
 
@@ -30,10 +31,12 @@ def calculate_extreme(code: str) -> dict[str, Any]:
             config = cursor.fetchone()
             if config is None:
                 raise HTTPException(status_code=404, detail="极值策略配置不存在")
-            cursor.execute("SELECT trade_date, open, high, low, close FROM stock_daily_kline WHERE code = %s ORDER BY trade_date", (code,))
+            cursor.execute("SELECT trade_date, qfq_open AS open, qfq_high AS high, qfq_low AS low, qfq_close AS close FROM stock_daily_kline WHERE code = %s AND trade_date >= %s ORDER BY trade_date", (code, BACKTEST_START))
             rows = cursor.fetchall()
             if not rows:
                 raise HTTPException(status_code=400, detail="该股票没有本地日线，请先采集数据")
+            if any(any(row.get(key) is None for key in ("open", "high", "low", "close")) for row in rows):
+                raise HTTPException(status_code=400, detail="前复权行情未完整同步，请先更新数据后重新计算")
     finally:
         conn.close()
     params = config["params"]
@@ -55,16 +58,23 @@ def get_extreme_results(code: str) -> dict[str, Any]:
     conn = get_connection()
     try:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT trade_date, close FROM stock_daily_kline WHERE code = %s AND close > 0 ORDER BY trade_date", (code,))
+            cursor.execute("SELECT trade_date, qfq_high AS high, qfq_low AS low, qfq_close AS close FROM stock_daily_kline WHERE code = %s AND trade_date >= %s AND qfq_high IS NOT NULL AND qfq_low IS NOT NULL AND qfq_close IS NOT NULL ORDER BY trade_date", (code, BACKTEST_START))
             closes = cursor.fetchall()
             dates = {"first_date": closes[0]["trade_date"] if closes else None,
                      "last_date": closes[-1]["trade_date"] if closes else None}
-            cursor.execute("SELECT id, trade_date, record_type, price, close_price, reason, recorded_at, cycle_no, is_latest_extreme FROM strategy_extreme_record WHERE code = %s ORDER BY id", (code,))
+            cursor.execute(
+                """SELECT id, trade_date, record_type, price, close_price, reason, recorded_at,
+                          cycle_no, is_latest_extreme, execution_date, execution_price, trade_no,
+                          trade_qty, trade_amount, position_qty_after, cash_after, realized_pnl
+                   FROM strategy_extreme_record WHERE code = %s ORDER BY id""",
+                (code,),
+            )
             rows = cursor.fetchall()
             cursor.execute(
-                """SELECT trade_date, qfq_close AS close FROM stock_daily_kline
-                   WHERE code = %s AND qfq_close IS NOT NULL ORDER BY trade_date""",
-                (code,),
+                """SELECT trade_date, qfq_high AS high, qfq_low AS low, qfq_close AS close FROM stock_daily_kline
+                   WHERE code = %s AND trade_date >= %s AND qfq_high IS NOT NULL
+                     AND qfq_low IS NOT NULL AND qfq_close IS NOT NULL ORDER BY trade_date""",
+                (code, BACKTEST_START),
             )
             display_closes = cursor.fetchall()
             config = {}
@@ -73,8 +83,28 @@ def get_extreme_results(code: str) -> dict[str, Any]:
                 config = (cursor.fetchone() or {}).get("params") or {}
     finally:
         conn.close()
-    records = [{**row, "trade_date": str(row["trade_date"]), "price": float(row["price"]),
-                "close_price": float(row["close_price"])} for row in rows]
+    numeric_fields = ("price", "close_price", "execution_price", "trade_amount", "cash_after", "realized_pnl")
+    records = [
+        {**row, "trade_date": str(row["trade_date"]),
+         **{key: float(row[key]) for key in numeric_fields if row.get(key) is not None}}
+        for row in rows
+    ]
+    fills = sorted((row for row in rows if row.get("trade_no") is not None), key=lambda row: row["trade_no"])
+    trade_summary = None
+    if fills:
+        first, last = fills[0], fills[-1]
+        sales = [Decimal(str(row["realized_pnl"])) for row in fills if row["realized_pnl"] is not None]
+        cash = Decimal(str(last["cash_after"]))
+        position = last["position_qty_after"]
+        initial = Decimal(str(first["trade_amount"]))
+        total_assets = cash + position * Decimal(str(closes[-1]["close"])) if closes else None
+        trade_summary = {
+            "initial_amount": float(initial), "buy_count": len(fills) - len(sales), "sell_count": len(sales),
+            "win_rate": 100 * sum(pnl > 0 for pnl in sales) / len(sales) if sales else None,
+            "realized_pnl": float(sum(sales, Decimal(0))), "position_qty": position, "cash": float(cash),
+            "total_assets": float(total_assets) if total_assets is not None else None,
+            "total_pnl": float(total_assets - initial) if total_assets is not None else None,
+        }
     summary = summarize_records(records, str(dates["first_date"]) if dates["first_date"] else None,
                                 str(dates["last_date"]) if dates["last_date"] else None, closes, display_closes)
     if isinstance(config, str):
@@ -84,7 +114,7 @@ def get_extreme_results(code: str) -> dict[str, Any]:
     display_periods = build_display_periods(summary, display_closes, config) if complete and display_closes else []
     return {"code": code, "calculated_at": max((row["recorded_at"] for row in rows), default=None),
             "last_close": float(closes[-1]["close"]) if closes else None,
-            **summary, "display_periods": display_periods}
+            **summary, "display_periods": display_periods, "trade_summary": trade_summary}
 
 
 class StrategyUpdateRequest(BaseModel):

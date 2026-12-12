@@ -108,8 +108,7 @@ def get_kline(
 
         with conn.cursor() as cur:
             cur.execute(
-                f"""SELECT trade_date, open, high, low, close, pre_close, volume, amount,
-                           qfq_open, qfq_high, qfq_low, qfq_close
+                f"""SELECT trade_date, volume, amount, qfq_open, qfq_high, qfq_low, qfq_close
                     FROM stock_daily_kline
                     WHERE {where}
                     ORDER BY trade_date ASC""",
@@ -129,23 +128,24 @@ def get_kline(
         if limit and total > limit:
             rows = rows[-limit:]
 
-        items = [
-            {
-                "trade_date": r["trade_date"].strftime("%Y-%m-%d"),
-                "open": float(r["open"]),
-                "high": float(r["high"]),
-                "low": float(r["low"]),
-                "close": float(r["close"]),
-                "pre_close": float(r["pre_close"]) if r["pre_close"] is not None else None,
-                "volume": int(r["volume"] or 0),
-                "amount": float(r["amount"] or 0),
-            }
-            for r in rows
-        ]
-        qfq_items = [
-            {**item, **{key: float(qfq_by_date[row["trade_date"]][key]) for key in ("open", "high", "low", "close")}}
-            for item, row in zip(items, rows) if row["trade_date"] in qfq_by_date
-        ] if not qfq_error else []
+        items = []
+        if not qfq_error:
+            # 昨收也由同一套前复权行情派生，不读取后复权pre_close。
+            previous_closes = {}
+            previous = None
+            for day, prices in sorted(qfq_by_date.items()):
+                previous_closes[day] = previous
+                previous = float(prices["close"])
+            for row in rows:
+                day = row["trade_date"]
+                items.append({
+                    "trade_date": day.strftime("%Y-%m-%d"),
+                    **{key: float(qfq_by_date[day][key]) for key in ("open", "high", "low", "close")},
+                    "pre_close": previous_closes[day],
+                    "volume": int(row["volume"] or 0),
+                    "amount": float(row["amount"] or 0),
+                })
+        qfq_items = items
         first = items[0]["trade_date"] if items else None
         last = items[-1]["trade_date"] if items else None
         return {

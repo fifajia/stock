@@ -1,10 +1,11 @@
 # 项目长期约定（stock 股票历史数据分析与监控）
 
 ## 数据口径
+- 取消起点切换后的20交易日忽略逻辑；2.2倍仅为75%回撤重置门槛，初始起点即买入，仍保留原有10交易日再买入统计窗口。
 - 数据源请求终止日加1天仅作边界补偿，前后复权均按原区间校验、入库和推进进度，不要求额外一天；扩大区间重试仍截回原业务日期区间。
 - 更新/重同步以北京时间 UTC+8 的15:30为当天完整性校验分界：此前跳过当天（含前复权核对），历史仍校验；此后缺当天日线时按数据源行情日期与成交量确认有当日成交才要求补齐，休市/停牌不报缺失，未知行情日期明确报错。必要时扩大区间额外重试最多3次。
-- 极值策略low统一受回撤门槛约束：从阶段高点或确认后的反弹高点回撤达到interval_percent后识别，反弹达到该阈值确认阶段低点；区域最低值须相对阶段高点回撤达标，不要求反弹。首个阶段高点前不单独生成low，高点当天不补造low，无合格低点时low为空；initial_low保留用于开启首个周期。详见docs/05。
-- 操作提醒单独存表，不记录策略参数；价格保存信号日真实前复权收盘价，原因与策略详情共用前复权文案。每股每次只新增晚于全部已有提醒最大信号日期的最新B/S一条（跨周期同样仅一条）；无B/S不写空记录或扫描进度。70%周期重置对应清仓S。完成/忽略记录确认人和时间，重算新增提醒时，先同事务自动忽略同股所有旧待确认提醒（不填写人工确认人和时间），再新增最新待确认；无新提醒不改状态，已处理/忽略记录不变。
+- 极值策略low统一受回撤门槛约束：从阶段高点或确认后的反弹高点回撤达到interval_percent后识别，反弹达到该阈值确认阶段低点；区域最低值须相对阶段高点回撤达标，不要求反弹。首个阶段高点前不单独生成low，高点当天不补造low，无合格低点时low为空；周期起点用cycle_start记录，取起点日最低价。详见docs/05。
+- 操作提醒单独存表；当前历史回测不生成或修改提醒，保留已有提醒查询及人工确认，实时提醒另行实现。
 - **K 线统一存储「后复权(HFQ)」**（2026-09-05 起，此前曾为前复权 qfq；已全量重写对齐）。
   - 采集端 `tencent_ws.get_daily_kline` 默认 `fq='hfq'`；接口节点 hfqday/qfqday/day（指数无复权概念走 day）。
   - 理由：长期收益评估与量化研究，价格持续累计分红送转、口径不随除权漂移。
@@ -16,14 +17,15 @@
 ## 数据表结构速览
 - stock_daily_kline(code, trade_date) 同行保存 hfq OHLC 和真实 qfq_*，成交量及来源共用；amount/pre_close 等预留列仍不采集。stock_info.adj_factor 和 trade_calendar 已移除；旧双表库使用 backend/sql/merge_stock_and_kline.sql。
 - stock_info(code) 合并关注属性和采集进度（first/last_kline_date、basic_synced、collect_status、collect_updated_at），所有添加股票均为关注股票；无独立关注开关。
-- 历史起点 2019-01-01（DEFAULT_START）。
+- 历史起点 2009-01-01（DEFAULT_START）。
 
 ## 架构约定（用户偏好，简要）
+- 2026-12-08历史回测新口径：2009年起全部本地前复权日线；区间回撤分母为累计日最高价减起点日最低价；40%止损与75%重置独立配置，回撤逐位四舍五入取整后严格比较。2.2倍逐位进位至两位；每次起点重置后重新等待倍数才检查75%回撤，买卖不受限制；25%阶段识别仍用收盘价。历史回测保存信号和模拟成交，不生成/修改操作提醒，暂不实现分钟行情、弹窗或金额股数登记。详细规则以docs/05为准。
 - 服务器需清空重部署时使用 deploy/deploy.sh IP --reset-database，先构建成功后删除专用 stock_mysql_data 卷，再按最新 schema.sql 初始化，不做历史迁移。普通部署保留数据，本机裸启数据库不由服务器脚本清理。
 - 数据表采用“分类前缀 + 用途”的小写 snake_case 单数命名：stock_info/stock_daily_kline、strategy_config/strategy_extreme_record、user_account/user_session、reminder_operation。数据库名仍为 stock；已有合表七表库执行 backend/sql/rename_category_tables.sql。后续策略详情表使用 strategy_ 前缀。
 - 各策略结果使用独立详情表，字段按算法定制；strategy_extreme_record 仅保存极值策略，不混写其他策略。取消通用 strategy_result 及 v_latest_strategy_result；已有库使用 backend/sql/drop_strategy_result.sql 移除。
 - 平台需登录；仅两种角色：`reader`（只读）、`operator`（可操作）。业务写接口由后端验证角色及 CSRF，会话落 MySQL。账号由命令行维护，无公开注册；用户暂时选择 HTTP，Cookie Secure 默认关闭，HTTPS 部署再开启。
-- 各策略独立参数、算法、结果表及展示，实际出现共性后再抽象。模板仅含策略信息及 params(value/default/min/max/description)，不含产品展示配置；下跌幅度直接维护70、35。极值每次变化新增独立记录，无周期编号，后端按规则分组，单一 recorded_at 时间。
+- 各策略独立参数、算法、结果表及展示，实际出现共性后再抽象。模板仅含策略信息及 params(value/default/min/max/description)，不含产品展示配置；区间止损/重置阈值维护40、75。cycle_no仅随75%周期重置递增，创新低只移动origin_low，单一 recorded_at 时间。
 - 极简：无 Redis/ORM/WebSocket/router 等；状态在进程内存重启自愈。
 - 后端 FastAPI(8000, uvicorn --reload) + 原生 pymysql SQL；前端 Vite+React(5173) + klinecharts + zustand 切页（无 react-router）。
 - 服务由 stock.ps1/stock.bat 管理（.pids 下 pid 文件，日志在 logs/）。
@@ -38,3 +40,14 @@
 - WSL 后端使用项目根目录 `.venv`；`stock.sh` 默认选择 `.venv/bin/python`，可用 `STOCK_PYTHON` 覆盖。数据库位于 Windows 主机，默认使用 WSL 网关地址，并将 `STOCK_MYSQL_HOST` / `STOCK_MYSQL_PORT` 传给后端；不自动启动任何服务。
 - uvicorn --reload 卡死（子进程 spawn KeyboardInterrupt，stale stdin）时，touch 无效，直接按 stock.ps1 参数重启并更新 .pids/backend.pid。
 - 前端菜单窗口 Ctrl+C/点 × 会连坐杀死 vite（NoNewWindow 共享控制台），约定退出菜单选 0。
+
+2026-12-11价格口径：所有策略计算、起点/高低点、2.2倍门槛、40%/75%回撤、B/S事件、股票池与K线展示均只使用真实前复权qfq_*。后复权OHLC暂保留采集存储，但不得参与业务计算或展示，禁止缺前复权时回退。计算入口遇前复权OHLC缺失须先报错补齐；切换后重算已有策略事件。K线items与qfq_items均为前复权，昨收由前复权收盘派生。
+
+
+2026-12-12买卖规则：首根有效日线收盘产生初始买入信号；新低换起点且持仓卖出；40%止损不受倍数限制；2.2倍（逐位两位后>=）确认正式周期并启用75%回撤结束。换起点不自动买回，空仓跨周期按规则5再买入；10日窗口跨起点延续。high_start表示开始跟踪高点，不是突破买入；本次只改历史回测和K线B/S，详见docs/05。
+
+每股首根有效日线收盘产生初始B信号，所有B/S信号统一按次一有效交易日前复权开盘价模拟成交。首笔1000股，后续百股取整，不计手续费和滑点，成交与信号同存事件表。
+
+正式周期与交易分开判断：候选低点创新低时切换，累计最高价相对候选低价逐位取两位达到2.20才确认周期，75%回撤结束周期。交易信号可出现在候选阶段，K线上同时显示已确认周期与所有B/S。右侧默认交易列表，可切换周期明细。
+
+每只股票的模拟账户仅在首笔投入1000股对应的本金。后续再买入使用该账户全部可用现金，股数向下取整至100股，不追加本金。

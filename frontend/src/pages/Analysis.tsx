@@ -49,17 +49,17 @@ export default function Analysis() {
   const [code, setCode] = useState<string | null>(null)
   /* ---- 当前标的状态 ---- */
   const [period, setPeriod] = useState<PeriodKey>('daily')
-  /** 策略使用后复权；默认展示行情源真实前复权。 */
+  /** 策略与图表统一使用真实前复权。 */
   const [mas, setMas] = useState<number[]>([5, 10, 20])
   const [sub, setSub] = useState<SubKey>('VOL')
   const [daily, setDaily] = useState<KlineDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailErr, setDetailErr] = useState('')
   const loadSeq = useRef(0)
-  const [warningDropPercent, setWarningDropPercent] = useState<number>()
+  const [strategyParams, setStrategyParams] = useState<StrategyItem["params"]>()
   const [extreme, setExtreme] = useState<ExtremeResult | null>(null)
   const [focusEvent, setFocusEvent] = useState<{ trade_date: string; reason: string } | null>(null)
-  const [selectedEvent, setSelectedEvent] = useState<Pick<ExtremeEvent, 'id' | 'cycle_no'> | null>(null)
+  const [selectedEvent, setSelectedEvent] = useState<Pick<ExtremeEvent, 'id' | 'cycle_no' | 'record_type'> | null>(null)
   const chartSection = useRef<HTMLDivElement>(null)
   const [showExtreme, setShowExtreme] = useState(true)
   const [showStrategyPanel, setShowStrategyPanel] = useState(true)
@@ -128,17 +128,16 @@ export default function Analysis() {
     let active = true
     http.get<StrategyItem[]>('/strategies')
       .then((items) => {
-        if (active) setWarningDropPercent(items.find((item) => item.strategy_key === 'extreme_value')
-          ?.params.warning_drop_percent?.value)
+        if (active) setStrategyParams(items.find((item) => item.strategy_key === 'extreme_value')?.params)
       })
-      .catch(() => { if (active) setWarningDropPercent(undefined) })
+      .catch(() => { if (active) setStrategyParams(undefined) })
     return () => { active = false }
   }, [])
 
   /* ---- 派生数据 ---- */
   const viewBars = useMemo(() => toChartBars(daily?.qfq_items ?? []), [daily])
-  const displayPrice = useCallback((day: string, _price: number): number =>
-    daily?.qfq_items.find((bar) => bar.trade_date === day)?.close ?? NaN, [daily])
+  const displayPrice = useCallback((day: string, price: number): number =>
+    Number.isFinite(price) ? price : daily?.qfq_items.find((bar) => bar.trade_date === day)?.close ?? NaN, [daily])
 
   const displayBars = useMemo(
     () => resampleBars(viewBars, period),
@@ -178,8 +177,8 @@ export default function Analysis() {
     [setStock],
   )
 
-  const selectStrategyEvent = useCallback(({ id, cycle_no }: ExtremeEvent) => {
-    setSelectedEvent({ id, cycle_no })
+  const selectStrategyEvent = useCallback(({ id, cycle_no, record_type }: ExtremeEvent) => {
+    setSelectedEvent({ id, cycle_no, record_type })
     setShowStrategyPanel(true)
   }, [])
 
@@ -367,7 +366,8 @@ export default function Analysis() {
             mas={mas}
             sub={sub}
             extreme={showExtreme ? strategyResult : null}
-            warningDropPercent={warningDropPercent}
+            warningDropPercent={strategyParams?.warning_drop_percent?.value}
+            resetDropPercent={strategyParams?.cycle_reset_drop_percent?.value}
             displayPrice={displayPrice}
             priceLabel="前复权"
             focusEvent={focusEvent}
@@ -413,7 +413,6 @@ export default function Analysis() {
             <div className="lg:absolute lg:inset-0">
               <ExtremeResults
                 displayPrice={displayPrice}
-                priceLabel="前复权"
                 code={code}
                 result={strategyResult}
                 onResult={updateStrategyResult}

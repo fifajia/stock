@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { http } from '@/api/client'
 import { Button } from '@/components/ui/primitives'
 import { EXTREME_EVENT_COLORS, TRADE_SIGNAL_MARKS } from '@/lib/kline'
@@ -7,60 +7,38 @@ import { useAuthStore } from '@/stores/authStore'
 import { useAppStore } from '@/stores/appStore'
 
 const labels: Record<string, string> = {
-  initial_low: '起始点', cycle_start: '周期起始点', cycle_reset: '终点（周期重置）', cycle_as_of: '当前', high: '高点', low: '低点',
+  cycle_start: '周期起始点', high_start: '2.2倍确认点', cycle_high: '最终高点', cycle_reset: '75%结束低点', high: '阶段高点', low: '阶段低点',
 }
 
 type EventLocation = Pick<ExtremeEvent, 'trade_date' | 'reason'>
 type EventRow = EventLocation & Pick<ExtremeEvent, 'record_type'> &
-  Partial<Pick<ExtremeEvent, 'id' | 'price' | 'is_cycle_maximum' | 'is_cycle_minimum' | 'display_reason'>>
+  Partial<Pick<ExtremeEvent, 'id' | 'cycle_no' | 'price' | 'is_cycle_maximum' | 'is_cycle_minimum' | 'display_reason' |
+    'execution_date' | 'execution_price' | 'trade_qty' | 'position_qty_after' |
+    'cash_after' | 'realized_pnl'>>
 
-const VISIBLE_EVENT_ROWS = 8
+const amountFormatter = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const money = (value: number | null | undefined) => value == null ? '—' : amountFormatter.format(value)
 
-function EventTableViewport({ rowCount, children }: { rowCount: number; children: ReactNode }) {
-  const viewportRef = useRef<HTMLDivElement>(null)
-
-  useLayoutEffect(() => {
-    const viewport = viewportRef.current
-    if (!viewport || rowCount <= VISIBLE_EVENT_ROWS) return
-    const table = viewport.querySelector('table')
-    const rows = Array.from(table?.tBodies[0]?.rows ?? []).slice(0, VISIBLE_EVENT_ROWS)
-    const lastVisibleRow = rows[VISIBLE_EVENT_ROWS - 1]
-    if (!table || !lastVisibleRow) return
-
-    const updateHeight = () => {
-      const height = lastVisibleRow.getBoundingClientRect().bottom - table.getBoundingClientRect().top
-      if (height > 0) viewport.style.maxHeight = `${height}px`
-    }
-
-    updateHeight()
-    const observer = new ResizeObserver(updateHeight)
-    observer.observe(table)
-    for (const row of rows) observer.observe(row)
-    return () => {
-      observer.disconnect()
-      viewport.style.maxHeight = ''
-    }
-  }, [rowCount])
-
-  return <div ref={viewportRef} className="mt-2 overflow-y-auto overflow-x-hidden">{children}</div>
-}
-
-export default function ExtremeResults({ code, result, selectedEvent, onResult, onLocate, onClose, displayPrice, priceLabel }: {
+export default function ExtremeResults({ code, result, selectedEvent, onResult, onLocate, onClose, displayPrice }: {
   code: string
   displayPrice: (day: string, price: number) => number
-  priceLabel: string
   result: ExtremeResult | null
-  selectedEvent: Pick<ExtremeEvent, 'id' | 'cycle_no'> | null
+  selectedEvent: Pick<ExtremeEvent, 'id' | 'cycle_no' | 'record_type'> | null
   onResult: (result: ExtremeResult | null) => void
   onLocate: (event: EventLocation) => void
   onClose?: () => void
 }) {
   const canOperate = useAuthStore((state) => state.user?.role === 'operator')
+  const [view, setView] = useState<'trades' | 'cycles'>('trades')
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const sequence = useRef(0)
   const selectedRowRef = useRef<HTMLTableRowElement>(null)
+
+  useEffect(() => {
+    if (selectedEvent) setView(TRADE_SIGNAL_MARKS[selectedEvent.record_type] ? 'trades' : 'cycles')
+  }, [selectedEvent])
 
   useLayoutEffect(() => {
     const row = selectedRowRef.current
@@ -68,7 +46,7 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
     const period = row.closest('details')
     if (period) period.open = true
     row.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [result, selectedEvent])
+  }, [result, selectedEvent, view])
 
   useEffect(() => {
     const request = ++sequence.current
@@ -113,19 +91,19 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
     )
   }
 
-  function eventsTable(events: EventRow[], periodNumber?: number) {
+  function eventsTable(events: EventRow[], trades = false, currentPeriod = false) {
     return (
-      <EventTableViewport rowCount={events.length}>
+      <div className="mt-2">
         <table className="w-full table-fixed text-left text-[12px]">
           <colgroup>
-            <col className="w-[19%]" />
-            <col className="w-[14%]" />
-            <col className="w-[12%]" />
-            <col className="w-[55%]" />
+            <col className={trades ? 'w-[23%]' : 'w-[19%]'} />
+            <col className={trades ? 'w-[17%]' : 'w-[14%]'} />
+            {!trades && <col className="w-[12%]" />}
+            <col className={trades ? 'w-[60%]' : 'w-[55%]'} />
           </colgroup>
           <thead>
             <tr>
-              {['日期', '事件', '价格', '说明'].map((label) => (
+              {(trades ? ['成交／信号日', '方向', '说明'] : ['事件日', '事件', '价格', '说明']).map((label) => (
                 <th key={label} className="break-words px-1 py-2 font-bold">{label}</th>
               ))}
             </tr>
@@ -133,9 +111,16 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
           <tbody>
             {events.map((event) => {
               const signal = TRADE_SIGNAL_MARKS[event.record_type]
+              const stockValue = event.position_qty_after != null && event.execution_price != null
+                ? event.position_qty_after * event.execution_price : null
+              const totalAssets = stockValue != null && event.cash_after != null
+                ? stockValue + event.cash_after : null
+              const floatingPnl = event === lastFill && event.record_type === 'rebuy' &&
+                stockValue != null && event.position_qty_after != null && lastClose != null
+                ? event.position_qty_after * lastClose - stockValue : null
               const color = EXTREME_EVENT_COLORS[event.record_type]
               const selected = selectedEvent !== null &&
-                selectedEvent.cycle_no === periodNumber && selectedEvent.id === event.id
+                selectedEvent.cycle_no === event.cycle_no && selectedEvent.id === event.id
               return (
                 <tr
                   key={event.id ?? event.record_type}
@@ -143,7 +128,11 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
                   aria-current={selected || undefined}
                   className={selected ? 'border-t border-indigo-200 bg-indigo-100' : 'border-t border-slate-100'}
                 >
-                  <td className="break-words px-1 py-2">{dateButton(event.trade_date, event.display_reason ?? event.reason)}</td>
+                  <td className="break-words px-1 py-2">
+                    {trades && event.execution_date && <div>{dateButton(event.execution_date, '前复权开盘成交')}</div>}
+                    {(!trades || !event.execution_date) ? dateButton(event.trade_date, event.display_reason ?? event.reason) :
+                      <div className="mt-1 text-[11px] text-slate-500">信号 {dateButton(event.trade_date, event.reason)}</div>}
+                  </td>
                   <td className="break-words px-1 py-2" style={{ color }}>
                     {signal ? (
                       <span className="inline-flex items-center gap-1 whitespace-nowrap">
@@ -152,82 +141,109 @@ export default function ExtremeResults({ code, result, selectedEvent, onResult, 
                         </span>
                         {signal.label}
                       </span>
-                    ) : labels[event.record_type]}
+                    ) : currentPeriod && event.record_type === 'cycle_high' ? '截至目前高点' : labels[event.record_type]}
                     {event.is_cycle_maximum && <div className="text-[11px]">周期最高</div>}
                     {event.is_cycle_minimum && <div className="text-[11px]">周期最低</div>}
                   </td>
-                  <td className="break-words px-1 py-2">{event.price != null && Number.isFinite(displayPrice(event.trade_date, event.price)) ? displayPrice(event.trade_date, event.price).toFixed(2) : '—'}</td>
-                  <td className="whitespace-pre-line break-words px-1 py-2 leading-relaxed">{event.display_reason ?? event.reason}</td>
+                  {!trades && <td className="break-words px-1 py-2">
+                    {event.price != null && Number.isFinite(displayPrice(event.trade_date, event.price)) ? displayPrice(event.trade_date, event.price).toFixed(2) : '—'}
+                  </td>}
+                  <td className="whitespace-pre-line break-words px-1 py-2 leading-relaxed">
+                    {trades && event.execution_date && <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs tabular-nums">
+                      {[
+                        [event.record_type === 'rebuy' ? '买入股数' : '卖出股数', event.trade_qty == null ? '—' : `${event.trade_qty} 股`],
+                        ['成交价', event.execution_price == null ? '—' : `¥${event.execution_price.toFixed(4)}`],
+                        ['账户资产', totalAssets == null ? '—' : `¥${money(totalAssets)}`],
+                        [floatingPnl == null ? '本次交易盈亏' : '浮动盈亏',
+                          (floatingPnl ?? event.realized_pnl) == null ? '—' : `¥${money(floatingPnl ?? event.realized_pnl)}`],
+                      ].map(([label, value]) => (
+                        <div key={label}>
+                          <dt className="inline text-slate-500">{label}</dt>{' '}
+                          <dd className="inline font-semibold text-slate-800">{value}</dd>
+                        </div>
+                      ))}
+                    </dl>}
+                    <div className={trades ? 'mt-2' : ''}>{event.display_reason ?? event.reason}</div>
+                    {signal && !event.execution_date && event.trade_date === lastDate &&
+                      <div className="mt-1 text-xs text-slate-500">等待下一交易日开盘</div>}
+                    {signal && !event.execution_date && event.trade_date !== lastDate && result?.trade_summary &&
+                      <div className="mt-1 text-xs text-slate-500">未成交</div>}
+                  </td>
                 </tr>
               )
             })}
           </tbody>
         </table>
-      </EventTableViewport>
+      </div>
     )
   }
 
-  const firstCycleStart = result?.display_periods.find((period) => period.number === 1)?.cycle_start
+  const tradeEvents = (result?.records ?? []).filter((event) => TRADE_SIGNAL_MARKS[event.record_type]).reverse()
+  const lastFill = tradeEvents.find((event) => event.execution_date)
   const lastDate = result?.last_date
-  const asOfEvent: EventRow | null = lastDate ? {
-    trade_date: lastDate,
-    record_type: 'cycle_as_of',
-    price: displayPrice(lastDate, NaN),
-    reason: '—',
-  } : null
+  const lastClose = result?.last_close
+  const stats = result?.trade_summary
+  const returnRate = stats && stats.total_pnl != null && stats.initial_amount > 0
+    ? (stats.total_pnl / stats.initial_amount * 100).toFixed(2) + '%' : null
 
   return (
     <section className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white px-4 py-4 text-sm shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="font-bold text-slate-800">极值策略 · 周期与阶段高低点</h3>
+          <h3 className="font-bold text-slate-800">极值策略</h3>
         </div>
         <div className="flex items-center gap-2"><Button variant="ghost" onClick={onClose}>关闭</Button><Button onClick={() => void calculate()} loading={busy} disabled={!canOperate || loading}>手工计算</Button></div>
+      </div>
+      <div className="mt-3 flex gap-2" role="group" aria-label="极值策略明细">
+        <Button variant={view === 'trades' ? 'primary' : 'outline'} aria-pressed={view === 'trades'} onClick={() => setView('trades')}>交易列表</Button>
+        <Button variant={view === 'cycles' ? 'primary' : 'outline'} aria-pressed={view === 'cycles'} onClick={() => setView('cycles')}>周期明细</Button>
       </div>
       {error && <div role="alert" className="mt-3 text-rose-600">{error}</div>}
       {loading && <p className="mt-3 text-slate-400">读取策略结果中…</p>}
       {result && <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-        <p className="my-2 text-xs text-slate-500">高低点、价格和参考阈值按{priceLabel}展示，周期和买卖信号按后复权判定。</p>
-        <p className="my-3 text-xs text-slate-500">行情范围：{result.first_date ?? '—'} ～ {result.last_date ?? '—'} · 已完成 {result.completed_count} 个完整周期 · 上次计算：{result.calculated_at?.replace('T', ' ') ?? '尚未计算'}</p>
-        {result.display_periods.length === 0 ? <>
-          <p className="py-3 text-slate-400">{result.periods.length ? '前复权行情不完整，请更新数据' : '暂无有效策略事件'}</p>
-          {asOfEvent && eventsTable([asOfEvent])}
-        </> : <>
+        {view === 'trades' && stats && <dl className="my-3 grid grid-cols-3 gap-x-5 gap-y-3 rounded-lg bg-slate-50 p-4 text-sm">
+          {[
+            ['本金', `¥${money(stats.initial_amount)}`],
+            ['最近总资产', stats.total_assets == null ? '—' : `¥${money(stats.total_assets)}`],
+            ['总盈亏', `${stats.total_pnl == null ? '—' : `¥${money(stats.total_pnl)}`}${returnRate ? `（${returnRate}）` : ''}`],
+            ['买入次数', `${stats.buy_count} 次`],
+            ['卖出次数', `${stats.sell_count} 次`],
+            ['胜率', stats.win_rate == null ? '—' : `${stats.win_rate.toFixed(2)}%`],
+          ].map(([label, value]) => <div key={label}><dt className="text-slate-500">{label}</dt><dd className="mt-1 text-base font-semibold text-slate-800">{value}</dd></div>)}
+        </dl>}
+        {view === 'trades' && !result.trade_summary && result.records.some((event) =>
+          event.record_type === 'rebuy' && event.trade_date < (lastDate ?? '')) &&
+          <p className="my-2 text-xs text-slate-500">暂无模拟成交记录，请重新计算。</p>}
+        {view === 'trades' ? (tradeEvents.length ? eventsTable(tradeEvents, true) :
+          <p className="py-3 text-slate-400">暂无买卖信号。</p>) : <>
+        {result.display_periods.length === 0 ? (
+          <p className="py-3 text-slate-400">{result.periods.length ? '前复权行情不完整，请更新数据' : '暂无已确认周期。'}</p>
+        ) : <>
           <div className="space-y-2">
             {result.display_periods.slice().sort((a, b) => b.start_date.localeCompare(a.start_date)).map((period) => {
-              const initial = period.status === 'initial'
-              const startDate = initial ? period.low?.trade_date ?? period.start_date : period.start_date
-              const endDate = period.end_date ?? lastDate
-              const startEvent = initial ? period.low : period.cycle_start
-              const endEvent = initial ? firstCycleStart : period.cycle_reset
+              const startDate = period.start_date
+              const endDate = period.end_date
+              const startEvent = period.cycle_start
+              const endEvent = period.cycle_reset
               const startReason = startEvent?.display_reason ?? startEvent?.reason ?? '周期起始点'
-              let endReason = endEvent?.display_reason ?? endEvent?.reason ?? '—'
-              const events: EventRow[] = [...period.records]
-              if (initial && firstCycleStart) {
-                events.push(firstCycleStart)
-              }
-              events.sort((a, b) => b.trade_date.localeCompare(a.trade_date))
-              if (!period.end_date && asOfEvent) {
-                const baseline = events.find((event) => event.trade_date < asOfEvent.trade_date &&
-                  (event.record_type === 'high' || event.record_type === 'low' || event.record_type === 'initial_low'))
-                if (baseline?.price && baseline.price > 0 && Number.isFinite(asOfEvent.price)) {
-                  const fromHigh = baseline.record_type === 'high'
-                  const change = ((asOfEvent.price ?? 0) / baseline.price - 1) * 100
-                  endReason = `${fromHigh ? '跌幅' : '涨幅'} ${(fromHigh ? -change : change).toFixed(2)}%（${baseline.price.toFixed(2)}-${baseline.trade_date}）`
-                }
-                events.unshift({ ...asOfEvent, reason: endReason })
-              }
+              const endReason = endEvent?.display_reason ?? endEvent?.reason ?? '—'
+              const events: EventRow[] = period.records.filter((event) =>
+                ['cycle_start', 'high_start', 'cycle_high', 'cycle_reset'].includes(event.record_type))
+              const order = ['cycle_start', 'high_start', 'cycle_high', 'cycle_reset']
+              events.sort((a, b) => order.indexOf(a.record_type) - order.indexOf(b.record_type))
 
               return <details key={period.number} open={!period.end_date} className="overflow-hidden rounded-lg border border-slate-200">
                 <summary className={`cursor-pointer break-words px-2 py-2 text-xs font-bold ${period.status === 'current' ? 'bg-indigo-50 text-indigo-700' : 'bg-slate-50 text-slate-700'}`}>
-                  {period.status === 'initial' ? '初始观察' : period.status === 'current' ? `当前周期（${period.number}）` : `第 ${period.number} 周期`} · {dateButton(startDate, startReason)} ～ {dateButton(endDate, endReason)}
+                  {period.status === 'current' ? `当前周期（${period.number}）` : `第 ${period.number} 周期`} · {dateButton(startDate, startReason)}
+                  {endDate && <> ～ {dateButton(endDate, endReason)}</>}
                 </summary>
                 <div className="overflow-hidden p-2">
-                  {eventsTable(events, period.number)}
+                  {eventsTable(events, false, period.status === 'current')}
                 </div>
               </details>
             })}
           </div>
+        </>}
         </>}
       </div>}
     </section>

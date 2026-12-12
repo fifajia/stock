@@ -7,9 +7,9 @@ import { useAuthStore } from '@/stores/authStore'
 
 const extremeLabels: Record<string, string> = {
   initial_high_multiple: '初始上涨倍数',
-  cycle_reset_drop_percent: '周期重置跌幅（%）',
+  cycle_reset_drop_percent: '周期重置区间回撤（%）',
   interval_percent: '阶段高低点识别阈值（%）',
-  warning_drop_percent: '下跌预警幅度（%）',
+  warning_drop_percent: '止损区间回撤（%）',
   rebuy_rise_percent: '沪深主板再买入涨幅（%）',
   rebuy_rise_percent_growth: '创业板、科创板再买入涨幅（%）',
 }
@@ -132,6 +132,7 @@ export default function Strategies() {
             <div className="space-y-4">
               <div className="rounded-lg bg-slate-50 px-4 py-3 text-sm text-slate-600">
                 <div>{selected.description}</div>
+                {selected.strategy_key === 'extreme_value' && <p className="mt-2">正式起点或创新低后，突破起点低价的2.2倍前只跟踪新低，不识别高点或判断回撤、买卖；突破后即可启用，不附加交易日等待。</p>}
               </div>
               <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-slate-700">
                 <input type="checkbox" disabled={!canOperate} checked={enabled} onChange={(event) => setEnabled(event.target.checked)} className="h-4 w-4 rounded border-slate-300 text-indigo-600" />
@@ -150,7 +151,7 @@ export default function Strategies() {
                       </label>
                     )
                   })}
-                  <p className="text-xs text-slate-400">初始低点上涨2.2倍开启外层周期，收盘从周期高点下跌70%重置。阶段高低点识别阈值默认25%，只识别周期内波动，不划分新的周期。下跌预警默认35%；再买入单日涨幅按板块独立配置，沪深主板默认4.5%，创业板、科创板默认9%，计算时按股票代码选择，其他标的沿用主板阈值。涨幅须严格超过对应阈值。全部使用收盘价；保存后请到股票分析页点击“手工计算”，已有结果不会自动更新。</p>
+                  <p className="text-xs text-slate-400">从2009年首根有效行情寻找低价起点，未突破2.2倍不划周期；突破后以最近起点低价日确认周期，持续更新高点和40%警戒线。75%回撤结束周期，再次突破倍数才确认下一周期。起点调整不代表买入，空仓按再买入条件恢复持仓，无20日等待。保存后请手工重算；回测不生成交易提醒。</p>
                   <details className="rounded-lg border border-slate-200 p-3">
                     <summary className="cursor-pointer text-xs font-medium text-slate-500">查看参数模板</summary>
                     <pre className="mt-2 overflow-x-auto rounded bg-slate-950 p-3 font-mono text-xs leading-5 text-slate-100">{JSON.stringify({

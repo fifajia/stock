@@ -7,8 +7,11 @@ import pandas as pd
 import pytest
 
 from app.api.kline import get_kline, list_kline_stocks
+from app.api.strategy import calculate_extreme
 from app.api.watchlist import list_watchlist
 from app.collector.service import CollectorService
+from app.strategy.strategies.extreme_value import ExtremeValueStrategy
+from fastapi import HTTPException
 
 
 @pytest.fixture
@@ -35,8 +38,15 @@ def storage(monkeypatch):
         INSERT INTO stock_daily_kline VALUES ('sh600000', '2020-01-02', 18, 20, 16, 19,
             NULL, 20000, 0, 'test', 9, 10, 8, 9.5);
         CREATE TABLE strategy_extreme_record (id INTEGER PRIMARY KEY, code TEXT, trade_date DATE,
-            record_type TEXT, price NUMERIC);
-        INSERT INTO strategy_extreme_record VALUES (1, 'sh600000', '2020-01-01', 'high', 21);
+            record_type TEXT, price NUMERIC, cycle_no INTEGER);
+        INSERT INTO strategy_extreme_record VALUES (1, 'sh600000', '2020-01-01', 'cycle_start', 9, 1);
+        INSERT INTO strategy_extreme_record VALUES (2, 'sh600000', '2020-01-01', 'high', 10.5, 1);
+        INSERT INTO strategy_extreme_record VALUES (4, 'sh600000', '2020-01-01', 'high_start', 11, 1);
+        ALTER TABLE strategy_extreme_record ADD COLUMN trade_no INTEGER;
+        ALTER TABLE strategy_extreme_record ADD COLUMN trade_amount NUMERIC;
+        ALTER TABLE strategy_extreme_record ADD COLUMN trade_qty INTEGER;
+        ALTER TABLE strategy_extreme_record ADD COLUMN cash_after NUMERIC;
+        ALTER TABLE strategy_extreme_record ADD COLUMN position_qty_after INTEGER;
         CREATE TABLE reminder_operation (code TEXT, status TEXT);
         INSERT INTO reminder_operation VALUES ('sh600000', 'pending');
     """)
@@ -74,23 +84,86 @@ def storage(monkeypatch):
 
 def test_merged_stock_queries_keep_prices_drawdown_and_reminder(storage):
     result = list_watchlist()[0]
-    assert result["last_close"] == 19
-    assert result["latest_high_price"] == 21
+    assert result["last_close"] == 9.5
+    assert result["latest_high_price"] == 11
     assert result["display_last_close"] == 9.5
-    assert result["display_high_price"] == 10.5
+    assert result["display_high_price"] == 11
     assert result["has_pending_reminder"] is True
-    assert result["drawdown_percent"] == pytest.approx(2 / 21 * 100)
+    assert result["drawdown_percent"] == pytest.approx(3 / 4 * 100)
     assert result["collect_status"] == "success"
+    assert result["strategy_return_percent"] is None
+    assert result["hold_return_percent"] is None
     assert list_kline_stocks()[0]["count"] == 2
 
 
-def test_merged_kline_returns_both_prices_with_same_limit(storage):
+def test_watchlist_compares_strategy_with_holding_from_first_fill(storage):
+    database, _ = storage
+    database.executemany(
+        """INSERT INTO strategy_extreme_record
+           (code, trade_date, record_type, cycle_no, trade_no, trade_amount, trade_qty, cash_after, position_qty_after)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            ("sh600000", "2020-01-01", "rebuy", 1, 1, 9000, 1000, 0, 1000),
+            ("sh600000", "2020-01-02", "warning", 1, 2, 9800, 1000, 9800, 0),
+            ("sh600000", "2020-01-03", "rebuy", 1, None, None, None, None, None),
+        ],
+    )
+    result = list_watchlist()[0]
+    assert result["strategy_return_percent"] == pytest.approx(800 / 9000 * 100)
+    assert result["hold_return_percent"] == pytest.approx(500 / 9000 * 100)
+
+
+def test_watchlist_uses_origin_adjustment_without_new_cycle(storage):
+    database, _ = storage
+    database.execute("INSERT INTO strategy_extreme_record (id, code, trade_date, record_type, price, cycle_no) VALUES (?, ?, ?, ?, ?, ?)",
+                     (3, "sh600000", "2020-01-02", "origin_low", 16, 1))
+    result = list_watchlist()[0]
+    assert result["latest_high_price"] is None
+    assert result["display_high_price"] is None
+    assert result["drawdown_percent"] is None
+
+
+def test_kline_only_returns_qfq_prices_with_same_limit(storage):
     result = get_kline("sh600000", start=None, end=None, limit=1)
     assert result["total"] == 2
     assert result["count"] == 1
-    assert result["items"][0]["close"] == 19
+    assert result["items"][0]["close"] == 9.5
     assert result["qfq_items"][0]["close"] == 9.5
     assert result["qfq_items"][0]["volume"] == 20000
+    assert result["items"] == result["qfq_items"]
+    assert result["items"][0]["pre_close"] == 10.5
+
+
+def test_strategy_calculation_uses_qfq_instead_of_stored_hfq(storage, monkeypatch):
+    database, connection = storage
+    database.execute("CREATE TABLE strategy_config (strategy_key TEXT, params TEXT)")
+    database.execute("INSERT INTO strategy_config VALUES (?, ?)", ("extreme_value", "{}"))
+    # 首日买入和高点跟踪均使用前复权价格，不能使用存储的后复权价格。
+    database.execute("UPDATE stock_daily_kline SET high=100,low=100,close=100,qfq_open=10,qfq_high=10,qfq_low=10,qfq_close=10 WHERE trade_date=?", ("2020-01-01",))
+    database.execute("UPDATE stock_daily_kline SET high=150,low=150,close=150,qfq_open=23,qfq_high=23,qfq_low=23,qfq_close=23 WHERE trade_date=?", ("2020-01-02",))
+    monkeypatch.setattr("app.api.strategy.get_connection", lambda: connection)
+    monkeypatch.setattr("app.api.strategy.get_extreme_results", lambda code: {})
+    captured = []
+    def calculate(self, data, basic, config):
+        captured.extend(self.analyze(data, basic, config)["records"])
+    monkeypatch.setattr(ExtremeValueStrategy, "calculate_and_save", calculate)
+    calculate_extreme("sh600000")
+    buy, = [event for event in captured if event["record_type"] == "rebuy"]
+    assert buy["price"] == 10
+    assert buy["execution_price"] == 23
+
+
+def test_strategy_missing_qfq_rejects_without_hfq_fallback(storage, monkeypatch):
+    database, connection = storage
+    database.execute("CREATE TABLE strategy_config (strategy_key TEXT, params TEXT)")
+    database.execute("INSERT INTO strategy_config VALUES (?, ?)", ("extreme_value", "{}"))
+    database.execute("UPDATE stock_daily_kline SET qfq_high=NULL WHERE trade_date=?", ("2020-01-01",))
+    monkeypatch.setattr("app.api.strategy.get_connection", lambda: connection)
+    calculate = Mock()
+    monkeypatch.setattr(ExtremeValueStrategy, "calculate_and_save", calculate)
+    with pytest.raises(HTTPException, match="前复权行情未完整同步"):
+        calculate_extreme("sh600000")
+    calculate.assert_not_called()
 
 
 def test_incomplete_qfq_still_reports_error_before_limit(storage):
@@ -99,7 +172,8 @@ def test_incomplete_qfq_still_reports_error_before_limit(storage):
     result = get_kline("sh600000", start=None, end=None, limit=1)
     assert result["qfq_items"] == []
     assert "未完整同步" in result["qfq_error"]
-    assert result["count"] == 1
+    assert result["items"] == []
+    assert result["count"] == 0
 
 
 def test_qfq_refresh_changes_only_qfq_fields(storage):

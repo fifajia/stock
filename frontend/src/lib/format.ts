@@ -14,8 +14,8 @@ export function todayStr(): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
 
-/** 本地时区 2019-01-01（历史数据起点约定） */
-export const HISTORY_START = '2019-01-01'
+/** 本地时区 2009-01-01（历史数据起点约定） */
+export const HISTORY_START = '2009-01-01'
 
 /** ISO 时间 → "YYYY-MM-DD HH:mm:ss"（年月日时分秒） */
 export function fmtDateTime(iso?: string): string {

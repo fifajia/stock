@@ -1,6 +1,7 @@
 """真实SQL事务回归：只保留最新新增点、前复权快照和人工确认。"""
 import sqlite3
 from datetime import date, datetime
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -12,7 +13,8 @@ from app.api.operation_reminders import BatchConfirmationRequest, ConfirmationRe
 from app.api.strategy import get_extreme_results
 from app.core.auth import COOKIE_NAME, User, csrf_token, current_user
 from app.main import app
-from app.strategy.strategies.extreme_value import ExtremeValueStrategy
+from app.strategy.strategies.extreme_value import ExtremeValueStrategy, summarize_records
+from app.strategy.reminders import save_latest_reminder
 
 CODE = "sh600000"
 USER = User(id=1, username="operator", role="operator")
@@ -27,12 +29,16 @@ def database():
         INSERT INTO stock_info VALUES ('sh600000', '浦发银行'), ('sz000001', '平安银行'), ('sh600001', '测试股票');
         CREATE TABLE user_account (id INTEGER PRIMARY KEY, username TEXT);
         INSERT INTO user_account VALUES (1, 'operator');
-        CREATE TABLE stock_daily_kline (code TEXT, trade_date DATE, close NUMERIC, qfq_close NUMERIC);
+        CREATE TABLE stock_daily_kline (code TEXT, trade_date DATE, close NUMERIC, qfq_close NUMERIC,
+                                       high NUMERIC, low NUMERIC, qfq_high NUMERIC, qfq_low NUMERIC);
         CREATE TABLE strategy_config (strategy_key TEXT PRIMARY KEY, params TEXT);
         CREATE TABLE strategy_extreme_record (
             id INTEGER PRIMARY KEY, code TEXT, trade_date DATE, record_type TEXT,
             price NUMERIC, close_price NUMERIC, reason TEXT, cycle_no INTEGER,
-            is_latest_extreme INTEGER, recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            is_latest_extreme INTEGER, recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            execution_date DATE, execution_price NUMERIC, trade_no INTEGER, trade_qty INTEGER,
+            trade_amount NUMERIC, position_qty_after INTEGER, cash_after NUMERIC, realized_pnl NUMERIC,
+            UNIQUE(code, execution_date)
         );
         CREATE TABLE reminder_operation (
             id INTEGER PRIMARY KEY, code TEXT, strategy_key TEXT, trade_date DATE,
@@ -50,7 +56,12 @@ def database():
         cursor.rowcount = sql_cursor.rowcount
 
     cursor.execute.side_effect = execute
-    cursor.executemany.side_effect = lambda sql, rows: sql_cursor.executemany(sql.replace("%s", "?"), rows)
+    def executemany(sql, rows):
+        sql_cursor.executemany(sql.replace("%s", "?"), [
+            tuple(str(value) if isinstance(value, Decimal) else value for value in row) for row in rows
+        ])
+
+    cursor.executemany.side_effect = executemany
     cursor.fetchone.side_effect = lambda: (dict(row) if (row := sql_cursor.fetchone()) is not None else None)
     cursor.fetchall.side_effect = lambda: [dict(row) for row in sql_cursor.fetchall()]
     conn.commit.side_effect = db.commit
@@ -63,14 +74,31 @@ def database():
 
 
 def calculate(db, prices, *, display_prices=None, code=CODE):
+    """显式调用独立提醒服务构造测试数据；产品回测不再调用该服务。"""
     days = pd.date_range("2020-01-01", periods=len(prices))
     db.execute("DELETE FROM stock_daily_kline WHERE code = ?", (code,))
     display = display_prices if display_prices is not None else [price / 10 + 1 for price in prices]
-    db.executemany("INSERT INTO stock_daily_kline VALUES (?, ?, ?, ?)",
-                   [(code, day.date(), price, display[index] if index < len(display) else None)
+    db.executemany("INSERT INTO stock_daily_kline VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   [(code, day.date(), price, display[index] if index < len(display) else None, price, price,
+                     display[index] if index < len(display) else None, display[index] if index < len(display) else None)
                     for index, (day, price) in enumerate(zip(days, prices))])
     db.commit()
-    return ExtremeValueStrategy().calculate_and_save(pd.DataFrame({"trade_date": days, "close": prices}), {"code": code})
+    data = pd.DataFrame({"trade_date": days, "open": prices, "close": prices, "high": prices, "low": prices})
+    result = ExtremeValueStrategy().calculate_and_save(data, {"code": code})
+    records = summarize_records(result["records"], str(days[0].date()), str(days[-1].date()),
+                                [{"trade_date": str(day.date()), "close": price} for day, price in zip(days, prices)])["records"]
+    cursor = db.cursor()
+    adapter = MagicMock()
+    adapter.execute.side_effect = lambda sql, params: cursor.execute(sql.replace("%s", "?"), params)
+    adapter.fetchone.side_effect = lambda: dict(cursor.fetchone())
+    adapter.fetchall.side_effect = lambda: [dict(row) for row in cursor.fetchall()]
+    try:
+        save_latest_reminder(adapter, code, records)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return result
 
 
 def reminders(db):
@@ -92,10 +120,11 @@ def test_first_calculation_only_saves_last_b_after_multiple_b_s(database):
 def test_no_bs_writes_nothing_and_next_calculation_starts_normally(database):
     db, _ = database
     calculate(db, [40, 100])
-    assert reminders(db) == []
-    calculate(db, [40, 100, 65])
     assert len(reminders(db)) == 1
-    assert reminders(db)[0]["reminder_type"] == "warning_sell"
+    assert reminders(db)[0]["reminder_type"] == "rebuy"
+    calculate(db, [40, 100, 65])
+    assert len(reminders(db)) == 2
+    assert reminders(db)[-1]["reminder_type"] == "warning_sell"
 
 
 def test_later_calculation_adds_only_latest_new_point(database):
@@ -130,7 +159,7 @@ def test_reset_produces_latest_clear_sell_and_cross_cycle_only_one(database):
     calculate(db, [40, 100, 65, 68, 30])
     row = reminders(db)[0]
     assert (row["trade_date"], row["reminder_type"], row["price"]) == (date(2020, 1, 5), "clear_sell", 4)
-    assert "70%" in row["reason"]
+    assert "75%" in row["reason"]
     assert row["reason"] == next(event["display_reason"] for event in get_extreme_results(CODE)["records"]
                                  if event["record_type"] == "cycle_reset")
 
@@ -141,13 +170,16 @@ def test_floor_reason_matches_details_and_uses_real_qfq_price(database):
     row = reminders(db)[0]
     event = next(event for event in get_extreme_results(CODE)["records"]
                  if event["record_type"] == "warning" and event["trade_date"] == "2020-01-06")
-    assert row["reason"] == event["display_reason"] == "跌破前期低点（7.00-2020-01-04）"
+    assert row["reason"] == event["display_reason"] == "跌破前期低点（7.00-2020-01-04），再买入后未突破前高"
     assert row["price"] == 6.9
 
 
 def test_latest_qfq_rebuilds_display_without_rewriting_signals(database):
     db, _ = database
-    calculate(db, [40, 100, 95, 65], display_prices=[4, 10, 9.5, 6.5])
+    calculate(db, [40, 100, 95, 65, 50], display_prices=[4, 10, 9.5, 6.5, 5])
+    # 保留一个已确认卖出提醒，独立于最后的周期结束事件。
+    db.execute("UPDATE reminder_operation SET trade_date = ? WHERE code = ?", ("2020-01-04", CODE))
+    db.commit()
     reminder = reminders(db)[0]
     confirm_reminder(reminder["id"], ConfirmationRequest(status="completed"), USER)
     stored = reminders(db)
@@ -155,15 +187,15 @@ def test_latest_qfq_rebuilds_display_without_rewriting_signals(database):
     assert old["display_periods"][0]["high"]["trade_date"] == "2020-01-02"
 
     for day, close in (("2020-01-01", 3), ("2020-01-02", 8), ("2020-01-03", 9), ("2020-01-04", 5)):
-        db.execute("UPDATE stock_daily_kline SET qfq_close = ? WHERE code = ? AND trade_date = ?", (close, CODE, day))
+        db.execute("UPDATE stock_daily_kline SET qfq_close = ?, qfq_high = ?, qfq_low = ? WHERE code = ? AND trade_date = ?", (close, close, close, CODE, day))
     db.commit()
 
     updated = get_extreme_results(CODE)
     period = updated["display_periods"][0]
     assert (period["high"]["trade_date"], period["high"]["price"]) == ("2020-01-03", 9)
     assert (period["low"]["trade_date"], period["low"]["price"]) == ("2020-01-04", 5)
-    assert period["cycle_start"]["display_reason"] == "初始点 3.00 × 2.2 = 6.60"
-    assert period["warnings"][0]["display_reason"] == "35% 警戒参考价 5.85"
+    assert period["cycle_start"]["price"] == 3
+    assert "止损参考价 6.60" in period["warnings"][0]["display_reason"]
     assert [(row["id"], row["trade_date"], row["price"]) for row in updated["records"]] == [
         (row["id"], row["trade_date"], row["price"]) for row in old["records"]
     ]
@@ -174,15 +206,14 @@ def test_latest_qfq_rebuilds_display_without_rewriting_signals(database):
     assert reminders(db) == stored
 
 
-def test_missing_qfq_rolls_back_strategy_and_notification(database):
+def test_missing_qfq_does_not_undo_separate_backtest(database):
     db, conn = database
     calculate(db, [40, 100])
-    original = [dict(row) for row in db.execute("SELECT * FROM strategy_extreme_record")]
     with pytest.raises(ValueError, match="真实前复权价格"):
         calculate(db, [40, 100, 65], display_prices=[5, 11])
-    assert reminders(db) == []
-    assert [dict(row) for row in db.execute("SELECT * FROM strategy_extreme_record")] == original
-    conn.rollback.assert_called_once()
+    assert len(reminders(db)) == 1
+    assert db.execute("SELECT COUNT(*) FROM strategy_extreme_record WHERE record_type = 'warning'").fetchone()[0] == 1
+    conn.rollback.assert_not_called()
 
 
 @pytest.mark.parametrize("status", ["completed", "ignored"])
@@ -351,11 +382,10 @@ def test_new_signal_ignores_all_old_pending_only_for_same_stock(database):
     assert [row["status"] for row in rows if row["code"] == "sz000001"] == ["pending"]
 
 
-def test_insert_failure_rolls_back_auto_ignore_and_strategy(database):
+def test_insert_failure_rolls_back_auto_ignore_but_preserves_separate_backtest(database):
     db, conn = database
     calculate(db, [40, 100, 65])
     original = reminders(db)
-    original_events = [dict(row) for row in db.execute("SELECT * FROM strategy_extreme_record")]
     db.executescript("""
         CREATE TRIGGER reject_new_reminder BEFORE INSERT ON reminder_operation
         BEGIN SELECT RAISE(ABORT, 'reminder insert failed'); END;
@@ -363,5 +393,58 @@ def test_insert_failure_rolls_back_auto_ignore_and_strategy(database):
     with pytest.raises(sqlite3.IntegrityError, match="reminder insert failed"):
         calculate(db, [40, 100, 65, 68])
     assert reminders(db) == original
-    assert [dict(row) for row in db.execute("SELECT * FROM strategy_extreme_record")] == original_events
-    conn.rollback.assert_called_once()
+    assert db.execute("SELECT COUNT(*) FROM strategy_extreme_record WHERE record_type = 'rebuy'").fetchone()[0] == 2
+    conn.rollback.assert_not_called()
+
+
+def test_next_open_fills_are_saved_and_summarized(database):
+    db, conn = database
+    days = pd.bdate_range("2020-01-02", periods=7)
+    opens = [42, 50, 80, 65, 55, 53, 54]
+    closes = [35, 80, 60, 63, 64, 54, 57]
+    highs = [max(o, c) for o, c in zip(opens, closes)]
+    lows = [35, 50, 60, 63, 49, 53, 54]
+    db.executemany("INSERT INTO stock_daily_kline VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   [(CODE, day.date(), c, c, h, l, h, l)
+                    for day, c, h, l in zip(days, closes, highs, lows)])
+    db.commit()
+    data = pd.DataFrame({"trade_date": days, "open": opens, "close": closes, "high": highs, "low": lows})
+    ExtremeValueStrategy().calculate_and_save(data, {"code": CODE})
+    cursor = conn.cursor.return_value.__enter__.return_value
+    fetchall = cursor.fetchall.side_effect
+
+    def fetch_mysql_rows():
+        rows = fetchall()
+        for row in rows:
+            for key in ("execution_price", "trade_amount", "cash_after", "realized_pnl"):
+                if row.get(key) is not None:
+                    row[key] = Decimal(str(row[key]))
+        return rows
+
+    cursor.fetchall.side_effect = fetch_mysql_rows
+    app.dependency_overrides[current_user] = lambda: USER
+    try:
+        response = TestClient(app).get(f"/api/strategies/extreme_value/results/{CODE}")
+    finally:
+        app.dependency_overrides.pop(current_user)
+    assert response.status_code == 200
+    result = response.json()
+    period, = result["display_periods"]
+    assert (period["status"], period["start_date"], period["end_date"]) == ("current", "2020-01-02", None)
+    fills = [e for e in result["records"] if e["execution_date"]]
+    assert all(isinstance(e["execution_price"], (int, float)) for e in fills)
+    assert [(e["trade_date"], str(e["execution_date"]), e["execution_price"], e["trade_qty"],
+             e["cash_after"], e["realized_pnl"]) for e in fills] == [
+        ("2020-01-02", "2020-01-03", 50, 1000, 0, None),
+        ("2020-01-06", "2020-01-07", 65, 1000, 65000, 15000),
+        ("2020-01-07", "2020-01-08", 55, 1100, 4500, None),
+        ("2020-01-08", "2020-01-09", 53, 1100, 62800, -2200),
+    ]
+    pending = [e for e in result["records"] if e["record_type"] == "rebuy" and e["execution_date"] is None]
+    assert [e["trade_date"] for e in pending] == ["2020-01-10"]
+    assert result["trade_summary"] == {
+        "initial_amount": 50000, "buy_count": 2, "sell_count": 2, "win_rate": 50,
+        "realized_pnl": 12800, "position_qty": 0, "cash": 62800,
+        "total_assets": 62800, "total_pnl": 12800,
+    }
+    assert reminders(db) == []

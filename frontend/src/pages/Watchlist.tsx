@@ -208,6 +208,7 @@ export default function Watchlist() {
                         <span className="ml-3">股票</span>
                       </th>
                       <th className={thCls}>回撤幅度</th>
+                      <th className={thCls}>收益对比</th>
                       <th className={thCls}>状态</th>
                       <th className={thCls}>数据日期</th>
                       <th className={`${thCls} text-right`}>操作</th>
@@ -239,7 +240,7 @@ export default function Watchlist() {
                               <span className="ml-2 text-xs text-slate-400">{w.remark}</span>
                             )}
                           </td>
-                          <td className={`${tdCls} whitespace-nowrap tabular-nums`} title="回撤按后复权计算；后附价格为对应交易日的真实前复权收盘价">
+                          <td className={`${tdCls} whitespace-nowrap tabular-nums`} title="区间回撤＝（累计最高价－最新收盘）÷（累计最高价－起点低价）；后附价格为真实前复权最新收盘/周期最高价">
                             {w.drawdown_percent != null && w.last_close != null && w.latest_high_price != null ? (
                               <span className={`relative inline-flex h-8 w-[200px] items-center overflow-hidden rounded-md ${atHigh ? 'bg-red-200 text-red-800' : 'bg-slate-100 text-green-950'}`}>
                                 {!atHigh && (
@@ -256,6 +257,10 @@ export default function Watchlist() {
                                 </span>
                               </span>
                             ) : <span className="inline-flex h-8 w-[200px] items-center rounded-md bg-slate-100 px-2 text-slate-400">—</span>}
+                          </td>
+                          <td className={`${tdCls} whitespace-nowrap tabular-nums`}>
+                            <div>策略 {w.strategy_return_percent == null ? '—' : `${w.strategy_return_percent.toFixed(2)}%`}</div>
+                            <div className="text-slate-500">持有 {w.hold_return_percent == null ? '—' : `${w.hold_return_percent.toFixed(2)}%`}</div>
                           </td>
                           <td className={tdCls}>
                             {w.has_pending_reminder ? (
@@ -499,7 +504,7 @@ function AddDialog({
           {selected && (
             <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
               <label className="mb-2 block text-xs font-medium text-slate-500">
-                3. 采集数据范围（默认 2019-01-01 至今天）
+                3. 采集数据范围（默认 2009-01-01 至今天）
               </label>
               <div className="flex items-center gap-2">
                 <input

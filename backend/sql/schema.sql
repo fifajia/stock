@@ -98,14 +98,23 @@ CREATE TABLE IF NOT EXISTS `strategy_extreme_record` (
   `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '极值记录ID',
   `code` VARCHAR(16) NOT NULL COMMENT '股票代码',
   `trade_date` DATE NOT NULL COMMENT '极值或状态实际发生日期',
-  `record_type` VARCHAR(16) NOT NULL COMMENT 'initial_low/cycle_start/cycle_reset/high/low/warning/rebuy',
-  `cycle_no` INT NOT NULL COMMENT '股票内周期编号，0初始观察，正式周期从1递增',
+  `record_type` VARCHAR(16) NOT NULL COMMENT 'cycle_start/high_start/cycle_high/cycle_reset/warning/rebuy',
+  `cycle_no` INT NOT NULL COMMENT '股票内周期编号，正式周期从1递增',
   `is_latest_extreme` TINYINT NOT NULL DEFAULT 0 COMMENT '本周期最终高低点1，其余事件0',
   `price` DECIMAL(16,6) NOT NULL COMMENT '极值或事件触发价格',
   `close_price` DECIMAL(16,6) NOT NULL COMMENT '发生日收盘价',
   `reason` VARCHAR(512) NOT NULL COMMENT '触发原因及判断数值',
+  `execution_date` DATE DEFAULT NULL COMMENT '次一有效交易日成交日期',
+  `execution_price` DECIMAL(16,6) DEFAULT NULL COMMENT '真实前复权开盘成交价',
+  `trade_no` INT UNSIGNED DEFAULT NULL COMMENT '单股成交序号',
+  `trade_qty` INT UNSIGNED DEFAULT NULL COMMENT '本笔成交股数',
+  `trade_amount` DECIMAL(20,6) DEFAULT NULL COMMENT '本笔成交额',
+  `position_qty_after` INT UNSIGNED DEFAULT NULL COMMENT '成交后持仓股数',
+  `cash_after` DECIMAL(20,6) DEFAULT NULL COMMENT '成交后现金',
+  `realized_pnl` DECIMAL(20,6) DEFAULT NULL COMMENT '卖出已实现盈亏',
   `recorded_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '数据库记录时间',
   PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_extreme_record_execution_date` (`code`, `execution_date`),
   KEY `idx_extreme_record_code_date` (`code`, `trade_date`, `id`),
   KEY `idx_extreme_record_code_type_date` (`code`, `record_type`, `trade_date`, `id`),
   KEY `idx_extreme_record_cycle_extreme` (`code`, `cycle_no`, `is_latest_extreme`, `record_type`)
@@ -118,7 +127,7 @@ CREATE TABLE IF NOT EXISTS `strategy_extreme_record` (
 INSERT IGNORE INTO `strategy_config`
   (`strategy_key`, `display_name`, `description`, `enabled`, `sort_order`)
 VALUES
-  ('extreme_value', '极值策略', '按收盘价识别25%大区间、低点回撤及35%警戒', 1, 0);
+  ('extreme_value', '极值策略', '2009年起历史回测、40%区间止损及75%区间重置', 1, 0);
 
 
 -- 5. 用户账号表
